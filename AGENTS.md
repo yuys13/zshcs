@@ -10,10 +10,14 @@ The primary goal is to provide completion features. It is built using the
 
 ## Documentation
 
-For detailed information about the internal design, mechanics of the completion
-engine, and data flow, please refer to:
+Refer to and maintain the following documentation files under `docs/`:
 
-- [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md)
+| Document | When to read | When to update |
+|---|---|---|
+| [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md) | Understanding overall 3-layer design, dependency rules, `DocumentManager`, config, errors, logging, or `doctor`. | Adding/moving layers, changing dependency boundaries, or modifying cross-cutting subsystems (`cli`, `config`, `doctor`, `document`, `error`, `logging`). |
+| [**docs/COMPLETION_ENGINE.md**](docs/COMPLETION_ENGINE.md) | Working on `bin/capture.zsh`, `bin/zptyrc.zsh`, `src/runtime/daemon.rs`, or the PTY completion pipeline. | Changing the daemon RPC protocol, `compadd` hook, supervisor timeout/cancellation logic, or completion resolution flow. |
+| [**docs/LSP_FEATURES.md**](docs/LSP_FEATURES.md) | Working on `src/lsp/` adapters, `src/analysis/` (`DocumentIndex`, scope, workspace), or experimental config options. | Adding/modifying LSP capabilities, experimental settings, `DocumentIndex` IR, scoping rules, or feature request lifecycles. |
+| [**docs/TESTING_AND_CI.md**](docs/TESTING_AND_CI.md) | Checking test organization, Criterion benchmarks, `.githooks/pre-commit`, or `.github/workflows/`. | Adding new test suites/benchmarks or changing pre-commit hooks or GitHub Actions CI workflows. |
 
 ## Development Methodology
 
@@ -41,18 +45,14 @@ To conserve LLM context window and prevent redundant execution:
 
 ## Project Structure
 
-- `src/main.rs`: The main CLI entry point of the application.
-- `src/lib.rs`: The root library crate exposing modules.
-- `src/server.rs`: The LSP server backend implementing `LanguageServer`.
-- `src/completion.rs`: Completion daemon runner and candidate parser.
-- `src/document.rs`: Document position and byte offset utilities.
-- `tests/`: Integration tests for server lifecycle and completions.
-- `bin/capture.zsh`: The Zsh script used to hook into Zsh's completion system
-  and capture candidates. Embedded and managed by the LSP server.
-- `docs/`: Contains project documentation, including architectural details.
-- `Cargo.toml`: The manifest file for this Rust project, containing metadata
-  and dependencies.
-- `.github/`: Contains GitHub Actions workflows, such as the CI pipeline.
+- `src/lsp/`: LSP server backend (`LanguageServer` trait) and protocol adapters for completion, definition, diagnostics, hover, and symbols.
+- `src/analysis/`: Pure Zsh static analysis layer (unified `DocumentIndex` IR, single-pass parser, scope resolver, syntax primitives, `source`/`.` workspace traversal, and builtins dictionary).
+- `src/runtime/`: External process runtime layer (completion daemon supervisor, `man` page runner/cache with Single-Flight, and `zsh -n` syntax check runner).
+- `src/{cli,config,doctor,document,error,lib,logging,main}.rs`: CLI entry point, configuration schema, `doctor` health checks, `DocumentManager` and `DocumentIndex` cache, error hierarchy, and `stderr` logging.
+- `bin/`: Embedded Zsh completion engine scripts (`capture.zsh`, `zptyrc.zsh`).
+- `tests/`, `benches/`: Rust integration/stress/Zsh-harness test suites and Criterion benchmarks.
+- `docs/`: Architecture, completion engine, LSP feature, and testing/CI documentation.
+- `Cargo.toml`, `flake.nix`, `.github/`, `.githooks/`: Rust manifest, Nix flake, CI workflows, and Git hooks.
 
 ## Pre-commit Checks
 
