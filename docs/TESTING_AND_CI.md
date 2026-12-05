@@ -1,0 +1,95 @@
+# Testing, Benchmarks & CI Pipelines
+
+This document describes the test suites, performance benchmarks, local pre-commit quality gate, and GitHub Actions CI workflows for `zshcs`.
+
+---
+
+## 1. Verification Architecture
+
+```mermaid
+flowchart LR
+    subgraph PreCommit ["Local Pre-Commit Hook (.githooks/pre-commit)"]
+        NIX_REEXEC["nix develop auto-reexec (when nix is present)"]
+        FMT["nix fmt -- --fail-on-change / cargo fmt --check"]
+        CLIPPY["cargo clippy --no-deps --all-targets -- -D warnings"]
+        BUILD["cargo build"]
+        TEST["cargo test --all-targets (includes tests/zsh/run_tests.zsh)"]
+        NIX_REEXEC --> FMT --> CLIPPY --> BUILD --> TEST
+    end
+
+    subgraph GitHubCI ["GitHub Actions (.github/workflows/)"]
+        RUST_CI["ci.yml: Ubuntu/macOS matrix + cargo-llvm-cov + Octocov (>=85%)"]
+        NIX_CI["nix.yml: nix fmt, nix flake check, devShell & nix build matrix"]
+        NIX_DIFF["nix-diff.yml: PR derivation diff comments"]
+        LOCKFILE["verify-lockfile.yml: gh actions-lock --verify"]
+    end
+
+    TEST --> GitHubCI
+```
+
+---
+
+## 2. Test Suites & Benchmarks
+
+### 2.1 Rust Unit & Integration Tests
+
+- **In-Module Unit Tests (`src/`)**: `#[cfg(test)]` modules inside `analysis/`, `runtime/`, `lsp/`, `cli.rs`, `config.rs`, `doctor.rs`, `document.rs`, `error.rs`, and `logging.rs` verify parser edge cases, scoping rules, UTF-16 offset math, daemon timeouts, and error conversions.
+- **Integration Test Suites (`tests/`)**:
+  - `tests/cli_test.rs`: CLI argument parsing (`--stdio`, `--help`, `--version`, `doctor`) and process lifecycle over stdio.
+  - `tests/completion_test.rs`: End-to-end LSP completion, `completionItem/resolve` (builtins, reserved words, and `man` caching), working directory switching, crash recovery, timeout handling, and Zsh script unit test execution.
+  - `tests/definition_test.rs`: `textDocument/definition` opt-in, dynamic toggling, functions, aliases, scoped variables, `source`/`.` jumps, and cross-file resolution.
+  - `tests/diagnostics_test.rs`: `zsh -n` syntax diagnostics opt-in, dynamic toggling, debouncing, error clearing, and buffer close cleanup.
+  - `tests/doctor_test.rs`: `zshcs doctor` prerequisite checks, mock failure paths, report rendering, and exit codes.
+  - `tests/hover_test.rs`: `textDocument/hover` opt-in, builtin/reserved word docs, local/sourced symbol docstrings, and `man` fallback.
+  - `tests/logging_test.rs`: `tracing` subscriber setup, `stderr` routing, `stdout` isolation, and `ZSHCS_LOG` / `RUST_LOG` filtering.
+  - `tests/server_test.rs`: `initialize` capabilities, incremental document sync, version monotonicity, invalid range rollback, and `zshcs/getDocumentContent`.
+  - `tests/stress_test.rs`: High-concurrency clients, concurrent `completionItem/resolve` load, large candidate batches, channel saturation, and deterministic PRNG fuzzing.
+  - `tests/symbols_test.rs`: `textDocument/documentSymbol` opt-in, hierarchical nesting of functions, variables, and aliases.
+
+### 2.2 Zsh Script Unit Test Harness (`tests/zsh/run_tests.zsh`)
+
+`tests/zsh/run_tests.zsh` tests `bin/capture.zsh` and `bin/zptyrc.zsh` directly (syntax checks with `zsh -n`, `zsh/zpty` and `zsh/zutil` module loading, isolated cache directories, `_zshcs_chdir`, `compadd` delegation/interception/affixes, and end-to-end PTY queries).
+
+It is executed as part of `tests/completion_test.rs` during `cargo test` rather than as a separate CI or pre-commit step.
+
+### 2.3 Performance Benchmarks (`benches/parser_benchmark.rs`)
+
+Criterion benchmarks (`cargo bench`) measure throughput and latency for:
+
+- `parse_candidate_line` (single-line variants and 1,000-candidate batches)
+- `infer_completion_kind`
+- `position_to_byte_offset` (ASCII and Unicode/emoji documents)
+- `DocumentState::apply_changes` (incremental edits)
+
+---
+
+## 3. Local Pre-Commit Hook (`.githooks/pre-commit`)
+
+Configure the repository's native pre-commit hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+When `nix` is installed and the hook is not already running inside `nix develop`, it automatically re-executes itself inside `nix develop` and runs four steps:
+
+1. **Formatting**: `nix fmt -- --fail-on-change` (or `cargo fmt --check` without Nix)
+2. **Linting**: `cargo clippy -q --no-deps --all-targets -- -D warnings`
+3. **Build**: `cargo build -q`
+4. **Tests**: `cargo test -q --all-targets`
+
+---
+
+## 4. GitHub Actions Workflows (`.github/workflows/`)
+
+- **`ci.yml` (Rust CI)**:
+  - `build`: Matrix across `ubuntu-latest` and `macos-latest` running `cargo fmt --check`, `cargo clippy --no-deps --all-targets -- -D warnings`, `cargo build --release`, and `cargo test --all-targets` (with `zsh` installed).
+  - `coverage`: Runs `cargo-llvm-cov` on `ubuntu-latest` and enforces coverage thresholds via `octocov` (`>= 85%`).
+  - `rust-all-checks`: Aggregator gate for `build` and `coverage`.
+- **`nix.yml` (Nix CI)**:
+  - `flake-check`: Runs `nix fmt -- --ci` and `nix flake check --no-build --all-systems --keep-going`.
+  - `dev-shell`: Runs `cargo clippy`, `cargo build --release`, and `cargo test` inside `nix develop` across `ubuntu-latest`, `macos-latest`, and `ubuntu-24.04-arm`.
+  - `build`: Runs `nix build` across the same three platforms.
+  - `nix-all-checks`: Aggregator gate for `flake-check`, `dev-shell`, and `build`.
+- **`nix-diff.yml` (Nix Diff)**: Computes derivation diffs for `devShells` and `packages` on pull requests and posts/updates a summary comment.
+- **`verify-lockfile.yml` (Action Lockfile Verification)**: Runs `gh actions-lock --verify` to ensure `.github/workflows/actions.lock` matches workflow action pins.
