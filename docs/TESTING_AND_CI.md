@@ -21,7 +21,7 @@ flowchart LR
         RUST_CI["ci.yml: Ubuntu/macOS matrix + cargo-llvm-cov + Octocov (>=85%)"]
         NIX_CI["nix.yml: nix fmt, nix flake check, devShell & nix build matrix"]
         NIX_DIFF["nix-diff.yml: PR derivation diff comments"]
-        LOCKFILE["verify-lockfile.yml: gh actions-lock --verify"]
+        LOCKFILE["verify-lockfile.yml: github/gh-actions-lock verify action"]
     end
 
     TEST --> GitHubCI
@@ -92,4 +92,4 @@ When `nix` is installed and the hook is not already running inside `nix develop`
   - `build`: Runs `nix build` across the same three platforms.
   - `nix-all-checks`: Aggregator gate for `flake-check`, `dev-shell`, and `build`.
 - **`nix-diff.yml` (Nix Diff)**: Computes derivation diffs for `devShells` and `packages` on pull requests and posts/updates a summary comment.
-- **`verify-lockfile.yml` (Action Lockfile Verification)**: Runs `gh actions-lock --verify` to ensure `.github/workflows/actions.lock` matches workflow action pins.
+- **`verify-lockfile.yml` (Action Lockfile Verification)**: Runs the `github/gh-actions-lock` verify action on `ubuntu-slim` to ensure `.github/workflows/actions.lock` matches workflow action pins.

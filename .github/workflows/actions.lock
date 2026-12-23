@@ -17,6 +17,7 @@ workflows:
         - 'cachix/install-nix-action@v32.1.0'
     '.github/workflows/verify-lockfile.yml':
         - 'actions/checkout@v7.0.1'
+        - 'github/gh-actions-lock@verify/v0.5.1'
 dependencies:
     'actions/cache@v6.1.0':
         ref: 'v6.1.0'
@@ -38,6 +39,11 @@ dependencies:
         commit: 'sha1-382a9ed9481c7c1f94f68b72ef105b3417c73877'
         owner_id: 36824654
         repo_id: 212301524
+    'github/gh-actions-lock@verify/v0.5.1':
+        ref: 'verify/v0.5.1'
+        commit: 'sha1-5fa07d19c267d19e29f4341f10fdf7f516375038'
+        owner_id: 9919
+        repo_id: 1217640442
     'k1low/gh-setup@5fb38d34ea857e5a942b6fe10f1723e55055f6c0':
         ref: 'v1.11.9'
         commit: 'sha1-5fb38d34ea857e5a942b6fe10f1723e55055f6c0'
