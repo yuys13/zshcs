@@ -18,8 +18,8 @@ flowchart LR
     end
 
     subgraph GitHubCI ["GitHub Actions (.github/workflows/)"]
-        RUST_CI["ci.yml: Ubuntu/macOS matrix + cargo-llvm-cov + Octocov (>=85%)"]
-        NIX_CI["nix.yml: nix fmt, nix flake check, devShell & nix build matrix"]
+        RUST_CI["ci.yml: Ubuntu (required) / macOS (optional) matrix + cargo-llvm-cov + Octocov (>=85%)"]
+        NIX_CI["nix.yml: nix fmt, nix flake check, devShell & nix-build matrix (ubuntu-latest required)"]
         NIX_DIFF["nix-diff.yml: PR derivation diff comments"]
         LOCKFILE["verify-lockfile.yml: github/gh-actions-lock verify action"]
     end
@@ -83,13 +83,11 @@ When `nix` is installed and the hook is not already running inside `nix develop`
 ## 4. GitHub Actions Workflows (`.github/workflows/`)
 
 - **`ci.yml` (Rust CI)**:
-  - `build`: Matrix across `ubuntu-latest` and `macos-latest` running `cargo fmt --check`, `cargo clippy --no-deps --all-targets -- -D warnings`, `cargo build --release`, and `cargo test --all-targets` (with `zsh` installed).
-  - `coverage`: Runs `cargo-llvm-cov` on `ubuntu-latest` and enforces coverage thresholds via `octocov` (`>= 85%`).
-  - `rust-all-checks`: Aggregator gate for `build` and `coverage`.
+  - `build`: Matrix (`fail-fast: false`) across `ubuntu-latest` and `macos-latest` running `cargo fmt --check`, `cargo clippy --no-deps --all-targets -- -D warnings`, `cargo build --release`, and `cargo test --all-targets` (with `zsh` installed). `build (ubuntu-latest)` is required in the `default branches` ruleset; `build (macos-latest)` is optional.
+  - `coverage`: Runs `cargo-llvm-cov` on `ubuntu-latest` and enforces coverage thresholds via `octocov` (`>= 85%`) (required).
 - **`nix.yml` (Nix CI)**:
-  - `flake-check`: Runs `nix fmt -- --ci` and `nix flake check --no-build --all-systems --keep-going`.
-  - `dev-shell`: Runs `cargo clippy`, `cargo build --release`, and `cargo test` inside `nix develop` across `ubuntu-latest`, `macos-latest`, and `ubuntu-24.04-arm`.
-  - `build`: Runs `nix build` across the same three platforms.
-  - `nix-all-checks`: Aggregator gate for `flake-check`, `dev-shell`, and `build`.
-- **`nix-diff.yml` (Nix Diff)**: Computes derivation diffs for `devShells` and `packages` on pull requests and posts/updates a summary comment.
+  - `flake-check`: Runs `nix fmt -- --ci` and `nix flake check --no-build --all-systems --keep-going` (required).
+  - `dev-shell`: Matrix (`fail-fast: false`) running `cargo clippy`, `cargo build --release`, and `cargo test` inside `nix develop` across `ubuntu-latest`, `macos-latest`, and `ubuntu-24.04-arm`. Only `dev-shell (ubuntu-latest)` is required in the `default branches` ruleset (`macos-latest` and `ubuntu-24.04-arm` are optional).
+  - `nix-build`: Matrix (`fail-fast: false`) running `nix build` across the same three platforms (named `nix-build` to avoid colliding with `ci.yml`'s `build` status check name). Only `nix-build (ubuntu-latest)` is required (`macos-latest` and `ubuntu-24.04-arm` are optional).
+- **`nix-diff.yml` (Nix Diff)**: Computes derivation diffs for `devShells` (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`) and `packages` (`x86_64-linux`) on `ubuntu-latest` for pull requests and posts/updates a summary comment.
 - **`verify-lockfile.yml` (Action Lockfile Verification)**: Runs the `github/gh-actions-lock` verify action on `ubuntu-slim` to ensure `.github/workflows/actions.lock` matches workflow action pins.

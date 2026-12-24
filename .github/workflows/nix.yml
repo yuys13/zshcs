@@ -17,6 +17,7 @@ jobs:
         run: nix flake check --no-build --all-systems --keep-going
   dev-shell:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
@@ -41,8 +42,9 @@ jobs:
             cargo build --release
             cargo test
           "
-  build:
+  nix-build:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
@@ -51,18 +53,3 @@ jobs:
       - uses: cachix/install-nix-action@v32.1.1
       - name: Nix Build
         run: nix build
-  nix-all-checks:
-    if: always()
-    needs: [flake-check, dev-shell, build]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Verify all Nix CI checks passed
-        env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          if ! echo "$NEEDS_JSON" | jq -e 'to_entries | length > 0 and all(.value.result == "success")' > /dev/null; then
-            echo "Some checks did not succeed:"
-            echo "$NEEDS_JSON" | jq -r 'to_entries[] | "  \(.key): \(.value.result)"'
-            exit 1
-          fi
-          echo "All Nix CI checks passed."
