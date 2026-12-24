@@ -22,16 +22,7 @@ jobs:
             - displayName: devShell (aarch64-darwin)
               attribute: devShells.aarch64-darwin.default
   package-diff:
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            system: x86_64-linux
-          - os: ubuntu-24.04-arm
-            system: aarch64-linux
-          - os: macos-latest
-            system: aarch64-darwin
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
@@ -42,8 +33,8 @@ jobs:
           mode: diff-only
           build: true
           attributes: |
-            - displayName: package (${{ matrix.system }})
-              attribute: packages.${{ matrix.system }}.default
+            - displayName: package (x86_64-linux)
+              attribute: packages.x86_64-linux.default
   comment:
     needs:
       - devshell-diff

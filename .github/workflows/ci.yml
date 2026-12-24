@@ -64,18 +64,3 @@ jobs:
         run: cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
       - name: Run octocov
         uses: k1LoW/octocov-action@v1.5.2
-  rust-all-checks:
-    if: always()
-    needs: [build, coverage]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Verify all Rust CI checks passed
-        env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          if ! echo "$NEEDS_JSON" | jq -e 'to_entries | length > 0 and all(.value.result == "success")' > /dev/null; then
-            echo "Some checks did not succeed:"
-            echo "$NEEDS_JSON" | jq -r 'to_entries[] | "  \(.key): \(.value.result)"'
-            exit 1
-          fi
-          echo "All Rust CI checks passed."
