@@ -1,5 +1,42 @@
 //! Shared symbolic input helpers for Kani proof harnesses (`#[cfg(kani)]` only).
 
+use tower_lsp::lsp_types::{Position, Range};
+
+use crate::analysis::model::FunctionDef;
+
+/// Generates an arbitrary LSP `Position`.
+pub(crate) fn any_position() -> Position {
+    Position::new(kani::any(), kani::any())
+}
+
+/// Generates an arbitrary LSP `Range`.
+pub(crate) fn any_range() -> Range {
+    Range::new(any_position(), any_position())
+}
+
+/// Generates an arbitrary `FunctionDef` with empty `String` fields (zero heap allocation).
+pub(crate) fn any_function_def() -> FunctionDef {
+    FunctionDef {
+        name: String::new(),
+        name_range: Range::default(),
+        full_range: any_range(),
+        signature: String::new(),
+        doc_comment: None,
+        parent_fn: None,
+    }
+}
+
+/// Returns `true` if `a` is at least as innermost as `b` under the parser/scope ordering
+/// (larger `start`, then smaller `end`).
+pub(crate) fn is_innermost_ge(a: Range, b: Range) -> bool {
+    let a_start = (a.start.line, a.start.character);
+    let b_start = (b.start.line, b.start.character);
+    if a_start != b_start {
+        return a_start > b_start;
+    }
+    (a.end.line, a.end.character) <= (b.end.line, b.end.character)
+}
+
 /// Concrete-index RFC 3629 (Unicode Table 3-7) UTF-8 DFA over `buf[..len]`.
 ///
 /// Iterates `0..N` with a concrete index and avoids variable-stride `i += 1..=4`

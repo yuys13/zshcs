@@ -521,3 +521,47 @@ AFTER=4
         ));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_utils::{any_function_def, any_position, is_innermost_ge};
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_fast_find_innermost_enclosing_function_invariants() {
+        let pos = any_position();
+        assert_eq!(
+            find_innermost_enclosing_function(&DocumentIndex::default(), pos),
+            None
+        );
+
+        let index = DocumentIndex {
+            functions: vec![any_function_def(), any_function_def()],
+            ..DocumentIndex::default()
+        };
+        let target = Range::new(pos, pos);
+
+        match find_innermost_enclosing_function(&index, pos) {
+            Some(idx) => {
+                assert!(idx < index.functions.len());
+                let best = index.functions[idx].full_range;
+                assert!(range_contains(&best, &target));
+
+                for f in &index.functions {
+                    if range_contains(&f.full_range, &target) {
+                        assert!(is_innermost_ge(best, f.full_range));
+                        if range_contains(&best, &f.full_range) {
+                            assert_eq!(best, f.full_range);
+                        }
+                    }
+                }
+            }
+            None => {
+                for f in &index.functions {
+                    assert!(!range_contains(&f.full_range, &target));
+                }
+            }
+        }
+    }
+}

@@ -1119,3 +1119,73 @@ fn_a() {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_utils::{any_function_def, any_range, is_innermost_ge};
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_fast_find_enclosing_fn_index_invariants() {
+        let fns = [any_function_def(), any_function_def()];
+        let len: usize = kani::any();
+        kani::assume(len <= 2);
+        let slice = &fns[..len];
+
+        let target = any_range();
+        let exclude_idx: Option<usize> = if kani::any() { Some(kani::any()) } else { None };
+
+        match find_enclosing_fn_index(slice, &target, exclude_idx) {
+            Some(idx) => {
+                assert!(idx < slice.len());
+                assert_ne!(Some(idx), exclude_idx);
+                let best = slice[idx].full_range;
+                assert!(range_contains(&best, &target));
+
+                for (i, f) in slice.iter().enumerate() {
+                    if Some(i) != exclude_idx && range_contains(&f.full_range, &target) {
+                        assert!(is_innermost_ge(best, f.full_range));
+                    }
+                }
+            }
+            None => {
+                for (i, f) in slice.iter().enumerate() {
+                    if Some(i) != exclude_idx {
+                        assert!(!range_contains(&f.full_range, &target));
+                    }
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn kani_fast_find_enclosing_fn_index_acyclic_under_strict_starts() {
+        let fns = [any_function_def(), any_function_def(), any_function_def()];
+        kani::assume(
+            (
+                fns[0].full_range.start.line,
+                fns[0].full_range.start.character,
+            ) < (
+                fns[1].full_range.start.line,
+                fns[1].full_range.start.character,
+            ),
+        );
+        kani::assume(
+            (
+                fns[1].full_range.start.line,
+                fns[1].full_range.start.character,
+            ) < (
+                fns[2].full_range.start.line,
+                fns[2].full_range.start.character,
+            ),
+        );
+
+        let i: usize = kani::any();
+        kani::assume(i < 3);
+        if let Some(parent) = find_enclosing_fn_index(&fns, &fns[i].full_range, Some(i)) {
+            assert!(parent < i);
+        }
+    }
+}

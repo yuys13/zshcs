@@ -66,7 +66,7 @@ Criterion benchmarks (`cargo bench`) measure throughput and latency for:
 
 Pure, panic-sensitive indexing, boundary, and state-machine logic is verified with [Kani](https://model-checking.github.io/kani/) (CBMC-based Rust model checker):
 
-- **Placement & Isolation**: Proof harnesses live in `#[cfg(kani)] mod kani_proofs` at the end of target modules (`src/document.rs`, `src/analysis/syntax.rs`), and shared symbolic input helpers live in `src/kani_utils.rs` (`#[cfg(kani)]` only), including `with_any_utf8` (a concrete-index RFC 3629 UTF-8 DFA that avoids `core::str::validations` CBMC symbolic-execution blowup). Keeping all proof code behind `#[cfg(kani)]` prevents impacting `cargo-llvm-cov` / `octocov` (`diff: 0%`), `cargo test`, or `nix build`.
+- **Placement & Isolation**: Proof harnesses live in `#[cfg(kani)] mod kani_proofs` at the end of target modules (`src/analysis/parser.rs`, `src/analysis/scope.rs`, `src/analysis/syntax.rs`, `src/document.rs`), and shared symbolic input helpers live in `src/kani_utils.rs` (`#[cfg(kani)]` only), including `with_any_utf8` (a concrete-index RFC 3629 UTF-8 DFA that avoids `core::str::validations` CBMC symbolic-execution blowup). Keeping all proof code behind `#[cfg(kani)]` prevents impacting `cargo-llvm-cov` / `octocov` (`diff: 0%`), `cargo test`, or `nix build`.
 - **Naming Convention**: Tier 1 fast PR harnesses use the `kani_fast_` prefix so CI can select them with `--harness kani_fast_`.
 - **Local Execution**:
   ```bash

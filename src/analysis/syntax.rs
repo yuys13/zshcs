@@ -794,7 +794,7 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
-    use crate::kani_utils::with_any_utf8;
+    use crate::kani_utils::{any_range, with_any_utf8};
 
     #[kani::proof]
     #[kani::unwind(8)]
@@ -836,6 +836,40 @@ mod kani_proofs {
             let b2: usize = kani::any();
             kani::assume(b1 <= b2);
             assert!(byte_to_utf16_col(line, b1) <= byte_to_utf16_col(line, b2));
+        });
+    }
+
+    #[kani::proof]
+    fn kani_fast_range_contains_order_invariants() {
+        let a = any_range();
+        let b = any_range();
+        let c = any_range();
+
+        let expected = (a.start.line, a.start.character) <= (b.start.line, b.start.character)
+            && (b.end.line, b.end.character) <= (a.end.line, a.end.character);
+        assert_eq!(range_contains(&a, &b), expected);
+        assert!(range_contains(&a, &a));
+        if range_contains(&a, &b) && range_contains(&b, &c) {
+            assert!(range_contains(&a, &c));
+        }
+        if range_contains(&a, &b) && range_contains(&b, &a) {
+            assert_eq!(a, b);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_fast_find_opening_brace_single_line_safety() {
+        with_any_utf8::<7>(|line| {
+            let lines = [line];
+            let start_col: usize = kani::any();
+            if let Some((l, c)) = find_opening_brace(&lines, 0, start_col) {
+                assert_eq!(l, 0);
+                assert!(c < line.len());
+                assert!(c >= start_col);
+                assert!(line.is_char_boundary(c));
+                assert_eq!(line.as_bytes()[c], b'{');
+            }
         });
     }
 }
