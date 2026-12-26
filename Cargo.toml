@@ -24,3 +24,6 @@ rstest = "0.29.0"
 name = "parser_benchmark"
 harness = false
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+

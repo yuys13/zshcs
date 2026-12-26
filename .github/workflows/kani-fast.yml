@@ -1,0 +1,101 @@
+name: Kani Fast
+permissions:
+  contents: read
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      harness:
+        description: "Optional --harness filter (defaults to kani_fast_)"
+        type: string
+        default: "kani_fast_"
+      kani_version:
+        description: "Optional Kani version override (defaults to 0.69.0)"
+        type: string
+        default: "0.69.0"
+concurrency:
+  group: kani-fast-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  kani-fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+      KANI_VERSION: ${{ inputs.kani_version || '0.69.0' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check relevant file changes
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")"
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              CHANGED="$(git diff --name-only "${BEFORE}...HEAD")"
+            else
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -Eq '^(src/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/kani-fast\.yml$)' <<< "$CHANGED"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Validate Kani version
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          if [[ ! "${KANI_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid KANI_VERSION: ${KANI_VERSION}" >&2
+            exit 1
+          fi
+      - name: Cache Kani installation
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.kani/kani-${{ env.KANI_VERSION }}
+            ~/.kani/rustup
+          key: ${{ runner.os }}-kani-bin-${{ env.KANI_VERSION }}
+      - name: Install and setup Kani
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          if ! cargo install --list | grep -qx "kani-verifier v${KANI_VERSION}:"; then
+            cargo install --locked kani-verifier --version "${KANI_VERSION}"
+          fi
+          if [ ! -x "$HOME/.kani/kani-${KANI_VERSION}/toolchain/bin/cargo" ]; then
+            rm -rf "$HOME/.kani/kani-${KANI_VERSION}"
+            RUSTUP_HOME="$HOME/.kani/rustup" "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-kani" setup
+          fi
+      - name: Cache Cargo Kani artifacts
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/kani
+          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-kani-${{ env.KANI_VERSION }}-cargo-
+      - name: Run fast Kani proofs
+        if: steps.changes.outputs.run == 'true'
+        env:
+          HARNESS_FILTER: ${{ inputs.harness || 'kani_fast_' }}
+        run: |
+          ARGS=(--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 60s)
+          if [ -n "$HARNESS_FILTER" ]; then
+            ARGS+=(--harness "$HARNESS_FILTER")
+          fi
+          RUSTUP_HOME="$HOME/.kani/rustup" "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-kani" "${ARGS[@]}"

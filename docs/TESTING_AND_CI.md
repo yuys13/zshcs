@@ -19,6 +19,7 @@ flowchart LR
 
     subgraph GitHubCI ["GitHub Actions (.github/workflows/)"]
         RUST_CI["ci.yml: Ubuntu (required) / macOS (optional) matrix + cargo-llvm-cov + Octocov (>=85%)"]
+        KANI_FAST["kani-fast.yml: Kani Tier 1 fast proofs (ubuntu-latest, optional)"]
         NIX_CI["nix.yml: nix fmt, nix flake check, devShell & nix-build matrix (ubuntu-latest required)"]
         NIX_DIFF["nix-diff.yml: PR derivation diff comments"]
         LOCKFILE["verify-lockfile.yml: github/gh-actions-lock verify action"]
@@ -61,6 +62,22 @@ Criterion benchmarks (`cargo bench`) measure throughput and latency for:
 - `position_to_byte_offset` (ASCII and Unicode/emoji documents)
 - `DocumentState::apply_changes` (incremental edits)
 
+### 2.4 Kani Formal Verification Harnesses
+
+Pure, panic-sensitive indexing, boundary, and state-machine logic is verified with [Kani](https://model-checking.github.io/kani/) (CBMC-based Rust model checker):
+
+- **Placement & Isolation**: Proof harnesses live in `#[cfg(kani)] mod kani_proofs` at the end of target modules (`src/document.rs`, `src/analysis/syntax.rs`), and shared symbolic input helpers live in `src/kani_utils.rs` (`#[cfg(kani)]` only), including `with_any_utf8` (a concrete-index RFC 3629 UTF-8 DFA that avoids `core::str::validations` CBMC symbolic-execution blowup). Keeping all proof code behind `#[cfg(kani)]` prevents impacting `cargo-llvm-cov` / `octocov` (`diff: 0%`), `cargo test`, or `nix build`.
+- **Naming Convention**: Tier 1 fast PR harnesses use the `kani_fast_` prefix so CI can select them with `--harness kani_fast_`.
+- **Local Execution**:
+  ```bash
+  # Run a single targeted harness
+  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness <name>
+  # Print a concrete counterexample as a unit test on failure
+  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness <name> \
+    -Z concrete-playback --concrete-playback=print
+  ```
+- **Why Excluded from Pre-commit & Nix**: Kani is intentionally excluded from `.githooks/pre-commit` (to keep commit latency low) and `flake.nix` (`nativeBuildInputs` / `devShells`), because `cargo-kani setup` downloads prebuilt CBMC/toolchain bundles over the network and does not fit Nix's offline build sandbox.
+
 ---
 
 ## 3. Local Pre-Commit Hook (`.githooks/pre-commit`)
@@ -85,6 +102,8 @@ When `nix` is installed and the hook is not already running inside `nix develop`
 - **`ci.yml` (Rust CI)**:
   - `build`: Matrix (`fail-fast: false`) across `ubuntu-latest` and `macos-latest` running `cargo fmt --check`, `cargo clippy --no-deps --all-targets -- -D warnings`, `cargo build --release`, and `cargo test --all-targets` (with `zsh` installed). `build (ubuntu-latest)` is required in the `default branches` ruleset; `build (macos-latest)` is optional.
   - `coverage`: Runs `cargo-llvm-cov` on `ubuntu-latest` and enforces coverage thresholds via `octocov` (`>= 85%`) (required).
+- **`kani-fast.yml` (Kani Fast)**:
+  - `kani-fast`: Runs Tier 1 Kani proofs (`--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 60s --harness kani_fast_`) on `ubuntu-latest` with `RUSTUP_HOME="$HOME/.kani/rustup"` and pinned `KANI_VERSION` (`0.69.0`). Triggered on `pull_request`, `push` to `main` (to seed shared caches), and `workflow_dispatch` (with optional `harness` and `kani_version` inputs). Uses an in-job `git diff` filter over `src/`, `Cargo.{toml,lock}`, `rust-toolchain.toml`, and `.github/workflows/kani-fast.yml` so docs-only PRs exit cleanly instead of hanging. Currently **optional** (advisory) until remaining Tier 1 PRs land and warm runs stay reliably under 3 minutes with zero flakiness and verified doc-only skips.
 - **`nix.yml` (Nix CI)**:
   - `flake-check`: Runs `nix fmt -- --ci` and `nix flake check --no-build --all-systems --keep-going` (required).
   - `dev-shell`: Matrix (`fail-fast: false`) running `cargo clippy`, `cargo build --release`, and `cargo test` inside `nix develop` across `ubuntu-latest`, `macos-latest`, and `ubuntu-24.04-arm`. Only `dev-shell (ubuntu-latest)` is required in the `default branches` ruleset (`macos-latest` and `ubuntu-24.04-arm` are optional).

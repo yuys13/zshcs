@@ -4,6 +4,8 @@ pub mod config;
 pub mod doctor;
 pub mod document;
 pub mod error;
+#[cfg(kani)]
+pub(crate) mod kani_utils;
 pub mod logging;
 pub mod lsp;
 pub mod runtime;
