@@ -47,7 +47,7 @@ To conserve LLM context window and prevent redundant execution:
 
 - Place proof harnesses in `#[cfg(kani)] mod kani_proofs` at the bottom of target modules, and shared symbolic input helpers in `src/kani_utils.rs`.
 - Gate all Kani-only code and helpers with `#[cfg(kani)]` so `cargo-llvm-cov` / `octocov` (`diff: 0%`) and `nix build` stay unaffected.
-- Use the `kani_fast_` prefix for Tier 1 PR harnesses (`cargo kani --lib --harness kani_fast_`).
+- Use the `kani_fast_` prefix for Tier 1 PR harnesses (`RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness kani_fast_`).
 - Keep Kani excluded from `.githooks/pre-commit` and `flake.nix` (`nativeBuildInputs` / `devShells`); verify proofs locally with `cargo-kani` and in `.github/workflows/kani-fast.yml`.
 
 ## Project Structure

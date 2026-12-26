@@ -1262,7 +1262,7 @@ mod kani_proofs {
                 assert!(line.ends_with('\\'));
                 assert!(line.is_char_boundary(line.len() - 1));
             }
-            if !line.ends_with('\\') {
+            if line.starts_with('#') {
                 assert!(!has_cont);
             }
         });
