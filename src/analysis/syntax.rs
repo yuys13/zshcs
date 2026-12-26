@@ -790,3 +790,52 @@ mod tests {
         assert_eq!(find_matching_closing_brace(&lines, 7, 11), (7, 12));
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_utils::with_any_utf8;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_utf16_col_to_byte_boundary_safety() {
+        with_any_utf8::<6>(|line| {
+            let u: u32 = kani::any();
+            let idx = utf16_col_to_byte(line, u);
+            assert!(idx <= line.len());
+            assert!(line.is_char_boundary(idx));
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn kani_fast_utf16_byte_roundtrip() {
+        with_any_utf8::<5>(|line| {
+            let b: usize = kani::any();
+            kani::assume(b <= line.len() && line.is_char_boundary(b));
+            assert_eq!(utf16_col_to_byte(line, byte_to_utf16_col(line, b)), b);
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_fast_utf16_col_to_byte_monotonicity() {
+        with_any_utf8::<4>(|line| {
+            let u1: u32 = kani::any();
+            let u2: u32 = kani::any();
+            kani::assume(u1 <= u2);
+            assert!(utf16_col_to_byte(line, u1) <= utf16_col_to_byte(line, u2));
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_fast_byte_to_utf16_col_monotonicity() {
+        with_any_utf8::<4>(|line| {
+            let b1: usize = kani::any();
+            let b2: usize = kani::any();
+            kani::assume(b1 <= b2);
+            assert!(byte_to_utf16_col(line, b1) <= byte_to_utf16_col(line, b2));
+        });
+    }
+}

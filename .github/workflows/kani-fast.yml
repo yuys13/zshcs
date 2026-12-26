@@ -1,0 +1,113 @@
+name: Kani Fast
+permissions:
+  contents: read
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+    inputs:
+      harness:
+        description: "Optional --harness filter (defaults to kani_fast_)"
+        type: string
+        default: "kani_fast_"
+      kani_version:
+        description: "Optional Kani version override (defaults to 0.69.0)"
+        type: string
+        default: "0.69.0"
+concurrency:
+  group: kani-fast-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  kani-fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+      KANI_VERSION: ${{ inputs.kani_version || '0.69.0' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check relevant file changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            CHANGED="$(git -c core.quotePath=false diff --name-only "origin/${BASE_REF}...HEAD")"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              CHANGED="$(git -c core.quotePath=false diff --name-only "${BEFORE_SHA}...HEAD")"
+            else
+              echo "run=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -Eq '^(src/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/kani-fast\.yml$)' <<< "$CHANGED"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Validate Kani version
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          if [[ ! "${KANI_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid KANI_VERSION: ${KANI_VERSION}" >&2
+            exit 1
+          fi
+      - name: Cache Kani installation
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.kani/cargo-root
+            ~/.kani/kani-${{ env.KANI_VERSION }}
+            ~/.kani/rustup
+          key: ${{ runner.os }}-kani-root-${{ env.KANI_VERSION }}
+      - name: Install and setup Kani
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          KANI_ROOT="$HOME/.kani/cargo-root"
+          KANI_BIN="$KANI_ROOT/bin/cargo-kani"
+          INSTALLED="$(cargo +stable install --root "$KANI_ROOT" --list)"
+          if [ ! -x "$KANI_BIN" ] || ! grep -Fqx "kani-verifier v${KANI_VERSION}:" <<< "$INSTALLED"; then
+            cargo +stable install --locked --force --root "$KANI_ROOT" kani-verifier --version "${KANI_VERSION}"
+          fi
+          if [ ! -x "$HOME/.kani/kani-${KANI_VERSION}/toolchain/bin/cargo" ]; then
+            rm -rf "$HOME/.kani/kani-${KANI_VERSION}"
+            RUSTUP_HOME="$HOME/.kani/rustup" "$KANI_BIN" setup
+          fi
+      - name: Cache Cargo Kani artifacts
+        if: steps.changes.outputs.run == 'true'
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/kani
+          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-kani-${{ env.KANI_VERSION }}-cargo-
+      - name: Run fast Kani proofs
+        if: steps.changes.outputs.run == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_HARNESS: ${{ inputs.harness }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            HARNESS_FILTER="$INPUT_HARNESS"
+          else
+            HARNESS_FILTER="kani_fast_"
+          fi
+          ARGS=(--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 60s)
+          if [ -n "$HARNESS_FILTER" ]; then
+            ARGS+=(--harness="$HARNESS_FILTER")
+          fi
+          RUSTUP_HOME="$HOME/.kani/rustup" "$HOME/.kani/cargo-root/bin/cargo-kani" "${ARGS[@]}"

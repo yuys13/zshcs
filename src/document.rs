@@ -1247,3 +1247,24 @@ mod tests {
         assert!(std::str::from_utf8(state_surrogate.text().as_bytes()).is_ok());
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_utils::with_any_utf8;
+
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn kani_fast_line_has_continuation_safety_and_invariants() {
+        with_any_utf8::<8>(|line| {
+            let has_cont = line_has_continuation(line);
+            if has_cont {
+                assert!(line.ends_with('\\'));
+                assert!(line.is_char_boundary(line.len() - 1));
+            }
+            if line.starts_with('#') {
+                assert!(!has_cont);
+            }
+        });
+    }
+}
