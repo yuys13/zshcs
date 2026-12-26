@@ -860,15 +860,32 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(10)]
     fn kani_fast_find_opening_brace_single_line_safety() {
+        let any_start_line: usize = kani::any();
+        let start_col: usize = kani::any();
+        assert_eq!(find_opening_brace(&[], any_start_line, start_col), None);
+
         with_any_utf8::<7>(|line| {
             let lines = [line];
-            let start_col: usize = kani::any();
-            if let Some((l, c)) = find_opening_brace(&lines, 0, start_col) {
+            // Keep `start_line` concrete over non-empty slices: a symbolic
+            // `start_line` prevents CBMC symex from pruning `line_idx > start_line`,
+            // entering `line.trim()` (`MultiCharEqSearcher`) before SAT solving.
+            assert_eq!(find_opening_brace(&lines, 1, start_col), None);
+            assert_eq!(find_opening_brace(&lines, usize::MAX, start_col), None);
+
+            let result = find_opening_brace(&lines, 0, start_col);
+            if let Some((l, c)) = result {
                 assert_eq!(l, 0);
                 assert!(c < line.len());
                 assert!(c >= start_col);
                 assert!(line.is_char_boundary(c));
                 assert_eq!(line.as_bytes()[c], b'{');
+            }
+            if start_col < line.len() {
+                match line.as_bytes()[start_col] {
+                    b'{' => assert_eq!(result, Some((0, start_col))),
+                    b'#' => assert_eq!(result, None),
+                    _ => {}
+                }
             }
         });
     }

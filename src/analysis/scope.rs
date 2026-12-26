@@ -525,7 +525,7 @@ AFTER=4
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
-    use crate::kani_utils::{any_function_def, any_position, is_innermost_ge};
+    use crate::kani_utils::{any_function_def_with_full_range, any_position, is_innermost_ge};
 
     #[kani::proof]
     #[kani::unwind(4)]
@@ -537,7 +537,10 @@ mod kani_proofs {
         );
 
         let index = DocumentIndex {
-            functions: vec![any_function_def(), any_function_def()],
+            functions: vec![
+                any_function_def_with_full_range(),
+                any_function_def_with_full_range(),
+            ],
             ..DocumentIndex::default()
         };
         let target = Range::new(pos, pos);

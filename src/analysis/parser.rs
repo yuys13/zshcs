@@ -1123,12 +1123,15 @@ fn_a() {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
-    use crate::kani_utils::{any_function_def, any_range, is_innermost_ge};
+    use crate::kani_utils::{any_function_def_with_full_range, any_range, is_innermost_ge};
 
     #[kani::proof]
     #[kani::unwind(4)]
     fn kani_fast_find_enclosing_fn_index_invariants() {
-        let fns = [any_function_def(), any_function_def()];
+        let fns = [
+            any_function_def_with_full_range(),
+            any_function_def_with_full_range(),
+        ];
         let len: usize = kani::any();
         kani::assume(len <= 2);
         let slice = &fns[..len];
@@ -1146,6 +1149,9 @@ mod kani_proofs {
                 for (i, f) in slice.iter().enumerate() {
                     if Some(i) != exclude_idx && range_contains(&f.full_range, &target) {
                         assert!(is_innermost_ge(best, f.full_range));
+                        if range_contains(&best, &f.full_range) {
+                            assert_eq!(best, f.full_range);
+                        }
                     }
                 }
             }
@@ -1162,7 +1168,11 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(4)]
     fn kani_fast_find_enclosing_fn_index_acyclic_under_strict_starts() {
-        let fns = [any_function_def(), any_function_def(), any_function_def()];
+        let fns = [
+            any_function_def_with_full_range(),
+            any_function_def_with_full_range(),
+            any_function_def_with_full_range(),
+        ];
         kani::assume(
             (
                 fns[0].full_range.start.line,

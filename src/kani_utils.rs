@@ -14,8 +14,13 @@ pub(crate) fn any_range() -> Range {
     Range::new(any_position(), any_position())
 }
 
-/// Generates an arbitrary `FunctionDef` with empty `String` fields (zero heap allocation).
-pub(crate) fn any_function_def() -> FunctionDef {
+/// Generates a `FunctionDef` whose only symbolic field is `full_range`.
+///
+/// All other fields (`name`, `name_range`, `signature`, `doc_comment`, and
+/// `parent_fn`) are fixed zero-allocation defaults. Avoid reusing this helper
+/// for harnesses that inspect those fields, as doing so would silently
+/// under-approximate the input space.
+pub(crate) fn any_function_def_with_full_range() -> FunctionDef {
     FunctionDef {
         name: String::new(),
         name_range: Range::default(),
