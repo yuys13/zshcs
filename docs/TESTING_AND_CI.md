@@ -34,7 +34,7 @@ flowchart LR
 
 ### 2.1 Rust Unit & Integration Tests
 
-- **In-Module Unit Tests (`src/`)**: `#[cfg(test)]` modules inside `analysis/`, `runtime/`, `lsp/`, `cli.rs`, `config.rs`, `doctor.rs`, `document.rs`, `error.rs`, and `logging.rs` verify parser edge cases, scoping rules, UTF-16 offset math, daemon timeouts, and error conversions.
+- **In-Module Unit Tests (`src/`)**: `#[cfg(test)]` modules inside `analysis/`, `runtime/`, `lsp/`, `cli.rs`, `config.rs`, `doctor.rs`, `document.rs`, `error.rs`, and `logging.rs` verify parser edge cases, scoping rules, UTF-16 offset math, daemon timeouts, and error conversions. Shared `#[cfg(test)]` synchronization helpers (such as `EnvLock` for unit tests that read or mutate process environment variables) live in `src/test_utils.rs`.
 - **Integration Test Suites (`tests/`)**:
   - `tests/cli_test.rs`: CLI argument parsing (`--stdio`, `--help`, `--version`, `doctor`) and process lifecycle over stdio.
   - `tests/completion_test.rs`: End-to-end LSP completion, `completionItem/resolve` (builtins, reserved words, and `man` caching), working directory switching, crash recovery, timeout handling, and Zsh script unit test execution.

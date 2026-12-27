@@ -9,6 +9,8 @@ pub(crate) mod kani_utils;
 pub mod logging;
 pub mod lsp;
 pub mod runtime;
+#[cfg(test)]
+pub(crate) mod test_utils;
 
 pub use cli::{Cli, Commands};
 pub use config::{Config, ExperimentalConfig};
