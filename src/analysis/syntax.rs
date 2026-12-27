@@ -535,6 +535,13 @@ fn is_comment_preceding_delim(b: u8) -> bool {
 /// updating `state` for quotes, escapes, `${...}` parameter expansions, `#` comments,
 /// and `{`/`}` nesting.
 ///
+/// Precondition: callers maintain `state.depth` bounded by total scanned input bytes,
+/// so increments cannot overflow `usize`.
+///
+/// Known limitations: without full command/pattern/command-substitution context tracking,
+/// `extended_glob` qualifiers (`(#...)`), word-position `{#}` / `\${#foo}`, and comments
+/// inside nested `${...$(... # })}` are not distinguished from comment starts.
+///
 /// Returns `(safe_start_col, Some(close_byte_end))` if `state.depth` drops from `> 0` to `0`
 /// at byte `close_byte_end - 1` (`}`), or `(safe_start_col, None)` otherwise.
 fn scan_brace_line(
@@ -855,13 +862,20 @@ mod tests {
 
     #[test]
     fn test_find_matching_closing_brace_non_char_boundary_and_oob_safety() {
-        // Mid-UTF-8-char `open_byte_col` (`あ` is bytes 0..3) must not panic on slicing.
-        assert_eq!(find_matching_closing_brace(&["あ{"], 0, 1), (0, 2));
+        // Mid-UTF-8-char `open_byte_col` (`あ` is bytes 0..3) must clamp safely without
+        // panicking and match the real closing brace rather than falling back to EOF.
+        assert_eq!(find_matching_closing_brace(&["あ{} tail"], 0, 1), (0, 3));
+        assert_eq!(find_matching_closing_brace(&["あ{} tail"], 0, 100), (0, 8));
         assert_eq!(
-            find_matching_closing_brace(&["あ{", "echo hi", "}"], 0, 2),
+            find_matching_closing_brace(&["あ{", "echo hi", "} tail"], 0, 2),
             (2, 1)
         );
-        assert_eq!(find_matching_closing_brace(&["あ{}"], 0, 100), (0, 3));
+        // Proves `detect_heredoc_delimiter(&line[safe_start..])` receives the clamped slice
+        // and skips the `}` inside the heredoc body.
+        assert_eq!(
+            find_matching_closing_brace(&["あ{ cat <<EOF", "}", "EOF", "}", "other"], 0, 1),
+            (3, 1)
+        );
         assert_eq!(find_matching_closing_brace(&[], 0, 0), (0, 0));
         assert_eq!(find_matching_closing_brace(&["fn() {}"], 5, 0), (0, 7));
     }
@@ -873,15 +887,24 @@ mod tests {
             "  echo ${#arr}",
             "  echo ${var#prefix}",
             "  echo ${var:-{nested#ok}}",
+            "  echo ${var:-",
+            "    # not a comment }",
             "  echo $#",
             "  echo foo#bar",
             r#"  echo a\{#b"#,
-            r##"  echo "q"#r 's}t' `echo \}`"##,
+            r#"  echo a\\#b"#,
+            r#"  echo \#\}"#,
+            r##"  echo "q"#r 'q'#r `echo hi`#r 's}t' `echo \}`"##,
             "  { echo nested; }",
             "}",
             "other() { echo ok; }",
         ];
-        assert_eq!(find_matching_closing_brace(&lines, 0, 7), (9, 1));
+        assert_eq!(find_matching_closing_brace(&lines, 0, 7), (13, 1));
+        // Escaped `#` must not start a comment, so the following unescaped `}` closes `fn`.
+        assert_eq!(
+            find_matching_closing_brace(&[r#"fn() { echo \#}"#, "other"], 0, 5),
+            (0, 15)
+        );
 
         // Real comments must still ignore closing braces on the same line.
         assert_eq!(
@@ -894,6 +917,26 @@ mod tests {
         );
         assert_eq!(
             find_matching_closing_brace(&["fn() { :;#} in comment", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["fn() { true &#}", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["fn() { true |#}", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["fn() { (#}", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["fn() { :\t#}", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&[r#"fn() { echo a\\ #}"#, "}"], 0, 5),
             (1, 1)
         );
 
@@ -1025,15 +1068,20 @@ mod kani_proofs {
             let mut state = initial_state;
             let (safe_start, closed_end) = scan_brace_line(line, start_col, &mut state);
 
-            // 1. Panic-free UTF-8 char-boundary safety for `&line[safe_start..]`
-            //    (regression guard for `detect_heredoc_delimiter(&line[safe_start..])`).
+            // 1. Panic-free UTF-8 char-boundary safety and ceiling minimality for
+            //    `&line[safe_start..]` (regression guard for `detect_heredoc_delimiter`).
             assert!(safe_start <= line.len());
             assert!(line.is_char_boundary(safe_start));
             let _ = &line[safe_start..];
-            if start_col <= line.len() && line.is_char_boundary(start_col) {
-                assert_eq!(safe_start, start_col);
+            if start_col <= line.len() {
+                assert!(safe_start >= start_col);
+                let mut k = start_col;
+                while k < safe_start {
+                    assert!(!line.is_char_boundary(k));
+                    k += 1;
+                }
             }
-            if start_col > line.len() {
+            if start_col >= line.len() {
                 assert_eq!(safe_start, line.len());
                 assert_eq!(closed_end, None);
                 assert_eq!(state, initial_state);
@@ -1058,8 +1106,22 @@ mod kani_proofs {
                 + u8::from(state.in_backtick);
             assert!(active_quotes <= 1);
 
-            // 4. Regression invariants for `${#<id>}`, mid-word `#`, and real `#` comments
-            //    from fresh default state at column 0.
+            // 4. Regression invariants for `${#<id>}`, multi-line `${...}`, mid-word `#`,
+            //    and real `#` comments.
+            if initial_state.depth == 1
+                && initial_state.param_brace_depth == 1
+                && !initial_state.in_single_quote
+                && !initial_state.in_double_quote
+                && !initial_state.in_backtick
+                && start_col == 0
+                && bytes.len() == 2
+                && bytes[0] == b'#'
+                && bytes[1] == b'}'
+            {
+                assert_eq!(closed_end, Some(2));
+                assert_eq!(state.depth, 0);
+                assert_eq!(state.param_brace_depth, 0);
+            }
             if initial_state == BraceScanState::default() && start_col == 0 {
                 if bytes.first() == Some(&b'#') {
                     assert_eq!(closed_end, None);
