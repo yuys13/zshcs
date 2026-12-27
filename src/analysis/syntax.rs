@@ -289,8 +289,10 @@ pub fn split_line_statements(line: &str) -> Vec<StatementSpan<'_>> {
             if paren_depth > 0 {
                 paren_depth -= 1;
             }
-        } else if b == b'{' && i > 0 && bytes[i - 1] == b'$' {
+        } else if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
             param_brace_depth += 1;
+            i += 2;
+            continue;
         } else if b == b'}' && param_brace_depth > 0 {
             param_brace_depth -= 1;
         } else if paren_depth == 0 && param_brace_depth == 0 {
@@ -460,8 +462,10 @@ pub fn detect_heredoc_delimiter(line: &str) -> Option<String> {
             continue;
         }
 
-        if b == b'{' && i > 0 && bytes[i - 1] == b'$' {
+        if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
             param_brace_depth += 1;
+            i += 2;
+            continue;
         } else if b == b'}' && param_brace_depth > 0 {
             param_brace_depth -= 1;
         } else if param_brace_depth == 0 && b == b'#' {
@@ -816,6 +820,27 @@ mod tests {
     }
 
     #[test]
+    fn test_split_line_statements_escaped_dollar_brace() {
+        let texts = |line| -> Vec<&str> {
+            split_line_statements(line)
+                .into_iter()
+                .map(|s| s.text)
+                .collect()
+        };
+        assert_eq!(texts(r"echo \${ # ; foo=1"), vec![r"echo \$"]);
+        assert_eq!(texts(r"echo \${; foo=1"), vec![r"echo \$", " foo=1"]);
+        assert_eq!(texts(r"echo \\\${ # ; foo=1"), vec![r"echo \\\$"]);
+        assert_eq!(
+            texts(r"echo \\${#var}; foo=1"),
+            vec![r"echo \\${#var}", " foo=1"]
+        );
+        assert_eq!(
+            texts(r"echo \\${var:-a;b}; foo=1"),
+            vec![r"echo \\${var:-a;b}", " foo=1"]
+        );
+    }
+
+    #[test]
     fn test_detect_heredoc_delimiter_with_length_expansion_and_hash_words() {
         let line1 = "cat <<EOF # comment";
         assert_eq!(detect_heredoc_delimiter(line1), Some("EOF".to_string()));
@@ -825,6 +850,20 @@ mod tests {
 
         let line3 = "cat <<< 'here-string'";
         assert_eq!(detect_heredoc_delimiter(line3), None);
+    }
+
+    #[test]
+    fn test_detect_heredoc_delimiter_escaped_dollar_brace() {
+        assert_eq!(detect_heredoc_delimiter(r"echo \${ # <<EOF"), None);
+        assert_eq!(detect_heredoc_delimiter(r"echo \\\${ # <<EOF"), None);
+        assert_eq!(
+            detect_heredoc_delimiter(r"echo \\${#foo} <<EOF"),
+            Some("EOF".to_string())
+        );
+        assert_eq!(
+            detect_heredoc_delimiter(r"echo \\${var#prefix} <<'END_DOC'"),
+            Some("END_DOC".to_string())
+        );
     }
 
     #[test]

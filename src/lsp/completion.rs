@@ -485,8 +485,10 @@ pub fn determine_completion_context(line_prefix: &str) -> (CompletionContext, &s
                     stack.push(ShellContext::Subshell);
                     i += 2;
                     continue;
-                } else if b == b'{' && i > 0 && bytes[i - 1] == b'$' {
+                } else if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
                     param_brace_depth += 1;
+                    i += 2;
+                    continue;
                 } else if b == b'}' && param_brace_depth > 0 {
                     param_brace_depth -= 1;
                 }
@@ -518,8 +520,10 @@ pub fn determine_completion_context(line_prefix: &str) -> (CompletionContext, &s
                 }
             }
             ShellContext::Normal | ShellContext::Subshell => {
-                if b == b'{' && i > 0 && bytes[i - 1] == b'$' {
+                if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
                     param_brace_depth += 1;
+                    i += 2;
+                    continue;
                 } else if b == b'}' && param_brace_depth > 0 {
                     param_brace_depth -= 1;
                 } else if param_brace_depth == 0 && b == b'#' {
@@ -3142,6 +3146,46 @@ local \
     ) {
         let (ctx, _) = determine_completion_context(prefix);
         assert_eq!(ctx, expected);
+    }
+
+    #[test]
+    fn test_determine_completion_context_escaped_dollar_brace() {
+        assert_eq!(
+            determine_completion_context(r"echo \${ # foo"),
+            (CompletionContext::None, "")
+        );
+        assert_eq!(
+            determine_completion_context(r"echo \\\${ # foo"),
+            (CompletionContext::None, "")
+        );
+        assert_eq!(
+            determine_completion_context(r"echo $(echo \${ # foo"),
+            (CompletionContext::None, "")
+        );
+        assert_eq!(
+            determine_completion_context(r#"echo "\${" # foo"#),
+            (CompletionContext::None, "")
+        );
+        assert_eq!(
+            determine_completion_context(r#"echo "\\\${" # foo"#),
+            (CompletionContext::None, "")
+        );
+        assert_eq!(
+            determine_completion_context(r#"echo "\${var:-" # foo"#),
+            (CompletionContext::None, "")
+        );
+        assert_eq!(
+            determine_completion_context(r"echo \\${ # foo"),
+            (CompletionContext::CommandOrWord, "foo")
+        );
+        assert_eq!(
+            determine_completion_context(r#"echo "\\${#arr}" # foo"#),
+            (CompletionContext::None, "")
+        );
+        assert_eq!(
+            determine_completion_context(r#"echo "\\${var:-" # foo"#),
+            (CompletionContext::CommandOrWord, "foo")
+        );
     }
 }
 

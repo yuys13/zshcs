@@ -190,8 +190,10 @@ fn line_has_continuation(line: &str) -> bool {
             }
         } else if b == b'\'' || b == b'"' || b == b'`' {
             in_quote = Some(b);
-        } else if b == b'{' && i > 0 && bytes[i - 1] == b'$' {
+        } else if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
             param_brace_depth += 1;
+            i += 2;
+            continue;
         } else if b == b'}' && param_brace_depth > 0 {
             param_brace_depth -= 1;
         } else if param_brace_depth == 0 && b == b'#' {
@@ -802,6 +804,8 @@ mod tests {
     #[case("echo ${#var} \\\nnext", 1, 4, Some("echo ${#var} next"))]
     #[case("echo a#b \\\nnext", 1, 4, Some("echo a#b next"))]
     #[case("echo a \\\\\\\nnext", 1, 4, Some("echo a \\\\next"))]
+    #[case("echo \\${ # comment \\\nnext", 1, 4, Some("next"))]
+    #[case("echo \\\\${#var} \\\nnext", 1, 4, Some("echo \\\\${#var} next"))]
     fn test_document_state_get_line_prefix_backslash_continuation(
         #[case] text: &str,
         #[case] line: u32,
@@ -814,6 +818,15 @@ mod tests {
             state.get_line_prefix(Position::new(line, character)),
             expected.map(str::to_string)
         );
+    }
+
+    #[test]
+    fn test_line_has_continuation_escaped_dollar_brace() {
+        assert!(!line_has_continuation(r"echo \${ # comment \"));
+        assert!(!line_has_continuation(r"echo \\\${ # comment \"));
+        assert!(line_has_continuation(r"echo \\${ # not comment } \"));
+        assert!(line_has_continuation(r"echo \\${#var} \"));
+        assert!(!line_has_continuation(r"echo $\{ # comment \"));
     }
 
     #[test]
@@ -1264,6 +1277,34 @@ mod kani_proofs {
             }
             if line.starts_with('#') {
                 assert!(!has_cont);
+            }
+
+            let bytes = line.as_bytes();
+            // Escaped `\${` must not enter parameter-brace depth: a subsequent
+            // comment delimiter + `#` starts a comment, suppressing continuation.
+            if bytes.len() >= 5
+                && bytes[0] == b'\\'
+                && bytes[1] == b'$'
+                && bytes[2] == b'{'
+                && (bytes[3].is_ascii_whitespace() || matches!(bytes[3], b';' | b'&' | b'|' | b'('))
+                && bytes[4] == b'#'
+            {
+                assert!(!has_cont);
+            }
+
+            // Even backslashes (`\\${...}`) must still enter parameter-brace depth
+            // so `#` inside `${...}` is not treated as a comment start.
+            if bytes.len() == 8
+                && bytes[0] == b'\\'
+                && bytes[1] == b'\\'
+                && bytes[2] == b'$'
+                && bytes[3] == b'{'
+                && (bytes[4].is_ascii_whitespace() || matches!(bytes[4], b';' | b'&' | b'|' | b'('))
+                && bytes[5] == b'#'
+                && bytes[6] == b'}'
+                && bytes[7] == b'\\'
+            {
+                assert!(has_cont);
             }
         });
     }
