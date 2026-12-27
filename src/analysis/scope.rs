@@ -304,7 +304,58 @@ pub fn resolve_variable_defs<'a>(
         .collect()
 }
 
-/// Extracts all locally defined symbols visible at `cursor_pos`, preserving document order and deduplicating.
+/// Classification of a variable definition's visibility in `visible_symbols_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalVarVisibility {
+    /// Variable is visible at the cursor position.
+    Visible,
+    /// Function-local declaration whose enclosing function does not contain the cursor
+    /// (including out-of-bounds `enclosing_fn` indices); hides this declaration and marks
+    /// `(enc_fn, name)` out of scope for subsequent reassignments.
+    OutOfScopeLocal(usize),
+    /// Variable is hidden (defined after the cursor, or reassigns an out-of-scope local).
+    Hidden,
+}
+
+/// Returns `true` if `enclosing_fn` refers to a valid function in `functions` whose
+/// `full_range` contains `cursor_pos`. Out-of-bounds indices safely return `false`.
+fn is_enclosing_fn_in_scope(
+    functions: &[FunctionDef],
+    enclosing_fn: usize,
+    cursor_pos: Position,
+) -> bool {
+    let cursor_range = Range::new(cursor_pos, cursor_pos);
+    functions
+        .get(enclosing_fn)
+        .is_some_and(|f| range_contains(&f.full_range, &cursor_range))
+}
+
+/// Classifies whether a variable definition ending at `name_end` is visible at `cursor_pos`.
+fn classify_visible_variable(
+    functions: &[FunctionDef],
+    cursor_pos: Position,
+    name_end: Position,
+    is_function_local: bool,
+    enclosing_fn: Option<usize>,
+    is_out_of_scope_local: impl FnOnce(usize) -> bool,
+) -> LocalVarVisibility {
+    if !pos_le(name_end, cursor_pos) {
+        return LocalVarVisibility::Hidden;
+    }
+    if let Some(enc_fn) = enclosing_fn {
+        if is_function_local && !is_enclosing_fn_in_scope(functions, enc_fn, cursor_pos) {
+            return LocalVarVisibility::OutOfScopeLocal(enc_fn);
+        }
+        if is_out_of_scope_local(enc_fn) {
+            return LocalVarVisibility::Hidden;
+        }
+    }
+    LocalVarVisibility::Visible
+}
+
+/// Extracts all locally defined symbols visible at `cursor_pos`, preserving document order and
+/// deduplicating. Function-local variables with out-of-bounds `enclosing_fn` indices are safely
+/// treated as out of scope.
 pub fn visible_symbols_at(index: &DocumentIndex, cursor_pos: Position) -> Vec<VisibleSymbol> {
     let mut entries: Vec<(Position, VisibleSymbol)> = Vec::new();
     let mut out_of_scope_locals: HashSet<(usize, &str)> = HashSet::new();
@@ -333,30 +384,29 @@ pub fn visible_symbols_at(index: &DocumentIndex, cursor_pos: Position) -> Vec<Vi
         }
     }
 
-    let cursor_range = Range::new(cursor_pos, cursor_pos);
     for v in &index.variables {
-        if !pos_le(v.name_range.end, cursor_pos) {
-            continue;
+        match classify_visible_variable(
+            &index.functions,
+            cursor_pos,
+            v.name_range.end,
+            v.is_function_local,
+            v.enclosing_fn,
+            |enc_fn| out_of_scope_locals.contains(&(enc_fn, v.name.as_str())),
+        ) {
+            LocalVarVisibility::Visible => {
+                entries.push((
+                    v.name_range.start,
+                    VisibleSymbol {
+                        name: v.name.clone(),
+                        kind: VisibleSymbolKind::Variable,
+                    },
+                ));
+            }
+            LocalVarVisibility::OutOfScopeLocal(enc_fn) => {
+                out_of_scope_locals.insert((enc_fn, v.name.as_str()));
+            }
+            LocalVarVisibility::Hidden => {}
         }
-        if v.is_function_local
-            && let Some(enc_fn) = v.enclosing_fn
-            && !range_contains(&index.functions[enc_fn].full_range, &cursor_range)
-        {
-            out_of_scope_locals.insert((enc_fn, v.name.as_str()));
-            continue;
-        }
-        if let Some(enc_fn) = v.enclosing_fn
-            && out_of_scope_locals.contains(&(enc_fn, v.name.as_str()))
-        {
-            continue;
-        }
-        entries.push((
-            v.name_range.start,
-            VisibleSymbol {
-                name: v.name.clone(),
-                kind: VisibleSymbolKind::Variable,
-            },
-        ));
     }
 
     entries.sort_by(|(pos_a, _), (pos_b, _)| {
@@ -379,6 +429,7 @@ pub fn visible_symbols_at(index: &DocumentIndex, cursor_pos: Position) -> Vec<Vi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::model::VariableDeclKind;
     use crate::analysis::parser::parse_document;
 
     #[test]
@@ -501,6 +552,84 @@ AFTER=4
         let syms_inside = visible_symbols_at(&index, Position::new(4, 12));
         let inside_names: Vec<&str> = syms_inside.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(inside_names, vec!["GLOBAL", "fn_a", "SECRET"]);
+    }
+
+    fn make_var_def(
+        name: &str,
+        line: u32,
+        is_function_local: bool,
+        enclosing_fn: Option<usize>,
+    ) -> VariableDef {
+        let range = Range::new(
+            Position::new(line, 0),
+            Position::new(line, name.len() as u32),
+        );
+        VariableDef {
+            name: name.to_string(),
+            name_range: range,
+            full_range: range,
+            kind: if is_function_local {
+                VariableDeclKind::Keyword("local")
+            } else {
+                VariableDeclKind::Direct
+            },
+            is_function_local,
+            signature: format!("{name}=1"),
+            doc_comment: None,
+            enclosing_fn,
+        }
+    }
+
+    #[test]
+    fn test_visible_symbols_at_out_of_bounds_enclosing_fn_does_not_panic_or_leak() {
+        // Case 1: Empty index.functions
+        let empty_fns_index = DocumentIndex {
+            variables: vec![
+                make_var_def("DANGLING_LOCAL", 1, true, Some(0)),
+                make_var_def("DANGLING_LOCAL", 2, false, Some(0)),
+                make_var_def("MAX_LOCAL", 3, true, Some(usize::MAX)),
+                make_var_def("MAX_LOCAL", 4, false, Some(usize::MAX)),
+                make_var_def("TOP", 5, true, Some(0)),
+                make_var_def("DANGLING_GLOBAL", 6, false, Some(0)),
+                make_var_def("TOP", 7, false, None),
+                make_var_def("TOP_LOCAL_NONE", 8, true, None),
+            ],
+            ..DocumentIndex::default()
+        };
+        let syms_empty = visible_symbols_at(&empty_fns_index, Position::new(10, 0));
+        let empty_names: Vec<&str> = syms_empty.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            empty_names,
+            vec!["DANGLING_GLOBAL", "TOP", "TOP_LOCAL_NONE"]
+        );
+
+        // Case 2: Single function (len == 1) with exact boundary enc_fn == 1
+        let single_fn_index = DocumentIndex {
+            functions: vec![FunctionDef {
+                name: "fn_a".to_string(),
+                name_range: Range::new(Position::new(1, 0), Position::new(1, 4)),
+                full_range: Range::new(Position::new(1, 0), Position::new(7, 1)),
+                signature: "fn_a()".to_string(),
+                doc_comment: None,
+                parent_fn: None,
+            }],
+            variables: vec![
+                make_var_def("TOP", 0, false, None),
+                make_var_def("IN_SCOPE", 2, true, Some(1)),
+                make_var_def("IN_SCOPE", 3, true, Some(0)),
+                make_var_def("TOP", 4, true, Some(1)),
+                make_var_def("OOB_LOCAL", 5, true, Some(1)),
+                make_var_def("OOB_LOCAL", 6, false, Some(1)),
+            ],
+            ..DocumentIndex::default()
+        };
+        let syms_inside = visible_symbols_at(&single_fn_index, Position::new(7, 0));
+        let inside_names: Vec<&str> = syms_inside.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(inside_names, vec!["TOP", "fn_a", "IN_SCOPE"]);
+
+        let syms_outside = visible_symbols_at(&single_fn_index, Position::new(8, 0));
+        let outside_names: Vec<&str> = syms_outside.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(outside_names, vec!["TOP", "fn_a"]);
     }
 
     #[test]
@@ -663,6 +792,103 @@ mod kani_proofs {
                     assert_eq!(vis_i, vis_j);
                 }
             }
+        }
+    }
+
+    #[kani::proof]
+    fn kani_fast_visible_variable_classification_safety_and_invariants() {
+        let functions = [
+            any_function_def_with_full_range(),
+            any_function_def_with_full_range(),
+        ];
+        let fn_len: usize = kani::any();
+        kani::assume(fn_len <= functions.len());
+        let fn_slice = &functions[..fn_len];
+
+        let cursor_pos = any_position();
+        let cursor_range = Range::new(cursor_pos, cursor_pos);
+
+        // 1. Bounds safety and exact equivalence of `is_enclosing_fn_in_scope`
+        let enc_idx: usize = kani::any();
+        let in_scope = is_enclosing_fn_in_scope(fn_slice, enc_idx, cursor_pos);
+        if enc_idx >= fn_len {
+            assert!(!in_scope);
+        } else {
+            assert_eq!(
+                in_scope,
+                range_contains(&fn_slice[enc_idx].full_range, &cursor_range)
+            );
+        }
+
+        // 2. Single-step `classify_visible_variable` specification
+        let name_end = any_position();
+        let is_function_local: bool = kani::any();
+        let enclosing_fn = any_option_usize();
+        let already_out_of_scope: bool = kani::any();
+        let decision = classify_visible_variable(
+            fn_slice,
+            cursor_pos,
+            name_end,
+            is_function_local,
+            enclosing_fn,
+            |idx| {
+                assert_eq!(Some(idx), enclosing_fn);
+                already_out_of_scope
+            },
+        );
+        if !pos_le(name_end, cursor_pos) {
+            assert_eq!(decision, LocalVarVisibility::Hidden);
+        } else {
+            match enclosing_fn {
+                None => assert_eq!(decision, LocalVarVisibility::Visible),
+                Some(fn_idx) => {
+                    let fn_contains_cursor = fn_idx < fn_len
+                        && range_contains(&fn_slice[fn_idx].full_range, &cursor_range);
+                    if is_function_local && !fn_contains_cursor {
+                        assert_eq!(decision, LocalVarVisibility::OutOfScopeLocal(fn_idx));
+                    } else if already_out_of_scope {
+                        assert_eq!(decision, LocalVarVisibility::Hidden);
+                    } else {
+                        assert_eq!(decision, LocalVarVisibility::Visible);
+                    }
+                }
+            }
+        }
+
+        // 3. Two-step stateful non-leakage and cross-scope isolation modeling `out_of_scope_locals`
+        let name_end_1 = any_position();
+        let is_local_1: bool = kani::any();
+        let enc_1 = any_option_usize();
+        let d1 =
+            classify_visible_variable(fn_slice, cursor_pos, name_end_1, is_local_1, enc_1, |_| {
+                false
+            });
+        let out_of_scope_fn = match d1 {
+            LocalVarVisibility::OutOfScopeLocal(idx) => Some(idx),
+            _ => None,
+        };
+
+        let name_end_2 = any_position();
+        let is_local_2: bool = kani::any();
+        let enc_2 = any_option_usize();
+        let d2 =
+            classify_visible_variable(fn_slice, cursor_pos, name_end_2, is_local_2, enc_2, |idx| {
+                out_of_scope_fn == Some(idx)
+            });
+
+        if out_of_scope_fn.is_some() && enc_2 == out_of_scope_fn {
+            assert_ne!(d2, LocalVarVisibility::Visible);
+        }
+        if pos_le(name_end_2, cursor_pos) && enc_2.is_none() {
+            assert_eq!(d2, LocalVarVisibility::Visible);
+        }
+        if pos_le(name_end_2, cursor_pos)
+            && let Some(f2) = enc_2
+            && Some(f2) != out_of_scope_fn
+            && (!is_local_2
+                || (f2 < fn_len && range_contains(&fn_slice[f2].full_range, &cursor_range)))
+        {
+            assert_eq!(d2, LocalVarVisibility::Visible);
         }
     }
 }
