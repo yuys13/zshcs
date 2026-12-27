@@ -288,12 +288,17 @@ pub fn resolve_variable_defs<'a>(
         .collect();
 
     let cursor_fn = cursor_pos.and_then(|pos| find_innermost_enclosing_function(index, pos));
+    let cursor_has_local = cursor_fn.is_some_and(|cur_fn| local_fns.contains(&cur_fn));
 
     matches
         .into_iter()
         .filter(|v| {
             is_variable_def_visible_in_scope(v.enclosing_fn, cursor_fn, |fn_idx| {
-                local_fns.contains(&fn_idx)
+                if Some(fn_idx) == cursor_fn {
+                    cursor_has_local
+                } else {
+                    local_fns.contains(&fn_idx)
+                }
             })
         })
         .collect()

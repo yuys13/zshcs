@@ -128,8 +128,12 @@ fn next_sanitized_chunk(input: &str, from: usize) -> Option<(usize, usize)> {
 /// to the completion daemon over its line-based stdin protocol, stripping ASCII control characters
 /// (`0x00..=0x1F`, `0x7F`) such as `\0`, `\r`, `\n`, `\t`, and ZLE/PTY control sequences.
 pub fn sanitize_daemon_input(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut pos = 0;
+    let Some((start, end)) = next_sanitized_chunk(input, 0) else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(input.len() - start);
+    out.push_str(&input[start..end]);
+    let mut pos = end;
     while let Some((start, end)) = next_sanitized_chunk(input, pos) {
         out.push_str(&input[start..end]);
         pos = end;
@@ -341,9 +345,11 @@ mod tests {
         let normal = "echo $HOME/${VAR} '~/path/file name.zsh' \"こんにちは\" 🎉🚀👨‍👩‍👧‍👦";
         assert_eq!(sanitize_daemon_input(normal), normal);
 
-        // Edge cases: empty input, all-control, leading control, and trailing control
+        // Edge cases: empty input, all-control (zero allocation), leading control, and trailing control
         assert_eq!(sanitize_daemon_input(""), "");
-        assert_eq!(sanitize_daemon_input("\n\r"), "");
+        let controls_only = sanitize_daemon_input("\n\r");
+        assert_eq!(controls_only, "");
+        assert_eq!(controls_only.capacity(), 0);
         assert_eq!(sanitize_daemon_input("\nabc"), "abc");
         assert_eq!(sanitize_daemon_input("abc\n"), "abc");
     }

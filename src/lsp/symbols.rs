@@ -17,11 +17,6 @@ fn compare_symbol_ranges(a: &Range, b: &Range) -> std::cmp::Ordering {
 
 /// Builds a hierarchical `DocumentSymbol` tree from a flat list of extracted symbols.
 fn build_symbol_tree(mut symbols: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
-    // Sort symbols:
-    // 1. By start line ascending
-    // 2. By start character ascending
-    // 3. By end line descending (enclosing symbols first)
-    // 4. By end character descending
     symbols.sort_by(|a, b| compare_symbol_ranges(&a.range, &b.range));
 
     let mut root: Vec<DocumentSymbol> = Vec::new();
