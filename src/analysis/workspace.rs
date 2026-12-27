@@ -71,6 +71,29 @@ pub fn read_sourced_file_bounded(path: &Path) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+/// Extracts the relative subpath following a tilde prefix (`~` or `~/...`),
+/// stripping any repeated leading `/` separators so joining onto `$HOME`
+/// cannot overwrite the home directory with an absolute path.
+///
+/// Returns `None` for non-tilde paths and named-user tildes (`~user/...`).
+fn strip_tilde_subpath(path: &str) -> Option<&str> {
+    let bytes = path.as_bytes();
+    if bytes.first() != Some(&b'~') {
+        return None;
+    }
+    if bytes.len() == 1 {
+        return Some("");
+    }
+    if bytes[1] != b'/' {
+        return None;
+    }
+    let mut start = 2;
+    while start < bytes.len() && bytes[start] == b'/' {
+        start += 1;
+    }
+    Some(&path[start..])
+}
+
 pub fn expand_and_normalize_source_path(path_str: &str, base_uri: &Url) -> Option<PathBuf> {
     if path_str.is_empty() {
         return None;
@@ -81,10 +104,12 @@ pub fn expand_and_normalize_source_path(path_str: &str, base_uri: &Url) -> Optio
         expanded_str = expanded_str
             .replace("$HOME", &home)
             .replace("${HOME}", &home);
-        if expanded_str == "~" {
-            expanded_str = home;
-        } else if let Some(sub) = expanded_str.strip_prefix("~/") {
-            expanded_str = PathBuf::from(home).join(sub).to_string_lossy().into_owned();
+        if let Some(sub) = strip_tilde_subpath(&expanded_str) {
+            expanded_str = if sub.is_empty() {
+                home
+            } else {
+                PathBuf::from(home).join(sub).to_string_lossy().into_owned()
+            };
         }
     }
 
@@ -109,23 +134,16 @@ pub fn resolve_source_path(path_str: &str, base_uri: &Url) -> Option<Url> {
         expanded_str = expanded_str
             .replace("$HOME", &home)
             .replace("${HOME}", &home);
-    }
 
-    // Tilde expansion (~ or ~/...)
-    if (expanded_str == "~" || expanded_str.starts_with("~/"))
-        && let Ok(home) = std::env::var("HOME")
-    {
-        let sub = if expanded_str == "~" {
-            ""
-        } else {
-            &expanded_str[2..]
-        };
-        let candidate = PathBuf::from(home).join(sub);
-        if candidate.exists() {
-            if let Ok(canon) = candidate.canonicalize() {
-                return Url::from_file_path(canon).ok();
+        // Tilde expansion (~ or ~/...)
+        if let Some(sub) = strip_tilde_subpath(&expanded_str) {
+            let candidate = PathBuf::from(home).join(sub);
+            if candidate.exists() {
+                if let Ok(canon) = candidate.canonicalize() {
+                    return Url::from_file_path(canon).ok();
+                }
+                return Url::from_file_path(candidate).ok();
             }
-            return Url::from_file_path(candidate).ok();
         }
     }
 
@@ -770,6 +788,15 @@ pub(crate) mod tests {
     fn test_expand_and_normalize_source_path_home_variants() {
         static HOME_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = HOME_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let temp_home = tempdir().expect("temp_home");
+        let home_path = temp_home.path();
+        let home_lib = home_path.join("lib.zsh");
+        std::fs::write(&home_lib, "echo home\n").unwrap();
+
+        let outside_dir = tempdir().expect("outside_dir");
+        let outside_file = outside_dir.path().join("outside.zsh");
+        std::fs::write(&outside_file, "echo outside\n").unwrap();
+
         let orig = std::env::var_os("HOME");
         struct Restore(Option<std::ffi::OsString>);
         impl Drop for Restore {
@@ -784,26 +811,134 @@ pub(crate) mod tests {
         }
         let _restore = Restore(orig);
         unsafe {
-            std::env::set_var("HOME", "/tmp/test_home");
+            std::env::set_var("HOME", home_path);
         }
 
         let base_uri = Url::parse("file:///work/main.zsh").unwrap();
         assert_eq!(
+            expand_and_normalize_source_path("~", &base_uri),
+            Some(home_path.to_path_buf())
+        );
+        assert_eq!(
+            expand_and_normalize_source_path("~/", &base_uri),
+            Some(home_path.to_path_buf())
+        );
+        assert_eq!(
+            expand_and_normalize_source_path("~//", &base_uri),
+            Some(home_path.to_path_buf())
+        );
+        assert_eq!(
             expand_and_normalize_source_path("~/lib.zsh", &base_uri),
-            Some(PathBuf::from("/tmp/test_home/lib.zsh"))
+            Some(home_path.join("lib.zsh"))
+        );
+        assert_eq!(
+            expand_and_normalize_source_path("~//lib.zsh", &base_uri),
+            Some(home_path.join("lib.zsh"))
+        );
+        assert_eq!(
+            expand_and_normalize_source_path("~///etc/passwd", &base_uri),
+            Some(home_path.join("etc/passwd"))
+        );
+        assert_eq!(
+            expand_and_normalize_source_path("~//a/../b.zsh", &base_uri),
+            Some(home_path.join("b.zsh"))
+        );
+        assert_eq!(
+            expand_and_normalize_source_path("~other/lib.zsh", &base_uri),
+            Some(PathBuf::from("/work/~other/lib.zsh"))
         );
         assert_eq!(
             expand_and_normalize_source_path("$HOME/a/../b.zsh", &base_uri),
-            Some(PathBuf::from("/tmp/test_home/b.zsh"))
+            Some(home_path.join("b.zsh"))
         );
         assert_eq!(
             expand_and_normalize_source_path("${HOME}/c.zsh", &base_uri),
-            Some(PathBuf::from("/tmp/test_home/c.zsh"))
+            Some(home_path.join("c.zsh"))
         );
         assert_eq!(
             expand_and_normalize_source_path("./sub/../rel.zsh", &base_uri),
             Some(PathBuf::from("/work/rel.zsh"))
         );
         assert_eq!(expand_and_normalize_source_path("", &base_uri), None);
+
+        let expected_home_lib_url = Url::from_file_path(home_lib.canonicalize().unwrap()).unwrap();
+        assert_eq!(
+            resolve_source_path("~//lib.zsh", &base_uri),
+            Some(expected_home_lib_url.clone())
+        );
+        assert_eq!(
+            resolve_source_path("~///lib.zsh", &base_uri),
+            Some(expected_home_lib_url)
+        );
+        // `outside_file.display()` starts with `/`, so `~/{outside_file}` starts with `~//...`
+        // and must NOT escape `$HOME` to resolve `outside_file`.
+        let escape_attempt = format!("~/{}", outside_file.display());
+        assert_eq!(resolve_source_path(&escape_attempt, &base_uri), None);
+    }
+
+    #[test]
+    fn test_strip_tilde_subpath_cases() {
+        assert_eq!(strip_tilde_subpath(""), None);
+        assert_eq!(strip_tilde_subpath("~"), Some(""));
+        assert_eq!(strip_tilde_subpath("~/"), Some(""));
+        assert_eq!(strip_tilde_subpath("~///"), Some(""));
+        assert_eq!(strip_tilde_subpath("~/a/b"), Some("a/b"));
+        assert_eq!(strip_tilde_subpath("~//a//b"), Some("a//b"));
+        assert_eq!(strip_tilde_subpath("~/あ"), Some("あ"));
+        assert_eq!(strip_tilde_subpath("~//あ"), Some("あ"));
+        assert_eq!(strip_tilde_subpath("~user/a"), None);
+        assert_eq!(strip_tilde_subpath("~あ"), None);
+        assert_eq!(strip_tilde_subpath("/abs"), None);
+        assert_eq!(strip_tilde_subpath("./rel"), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_utils::with_any_utf8;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_strip_tilde_subpath_invariants() {
+        with_any_utf8::<6>(|path| {
+            let res = strip_tilde_subpath(path);
+            let bytes = path.as_bytes();
+
+            match res {
+                Some(sub) => {
+                    // 1. Only exact "~" or "~/..." inputs are matched (never "~user").
+                    assert!(bytes.first() == Some(&b'~'));
+                    assert!(bytes.len() == 1 || bytes.get(1) == Some(&b'/'));
+
+                    // 2. Regression invariant: returned subpath never starts with '/',
+                    //    so `PathBuf::from(home).join(sub)` cannot discard `home`.
+                    let sub_bytes = sub.as_bytes();
+                    assert!(sub_bytes.first() != Some(&b'/'));
+
+                    // 3. `sub` is an exact suffix of `path` on a valid UTF-8 char boundary,
+                    //    and every byte between the leading '~' and `sub` is '/'.
+                    assert!(sub_bytes.len() < bytes.len());
+                    let prefix_len = bytes.len() - sub_bytes.len();
+                    assert!(path.is_char_boundary(prefix_len));
+
+                    let mut k = 1;
+                    while k < prefix_len {
+                        assert_eq!(bytes[k], b'/');
+                        k += 1;
+                    }
+
+                    let mut j = 0;
+                    while j < sub_bytes.len() {
+                        assert_eq!(bytes[prefix_len + j], sub_bytes[j]);
+                        j += 1;
+                    }
+                }
+                None => {
+                    // Completeness: never rejects "~" or "~/...".
+                    assert!(bytes.first() != Some(&b'~') || (bytes.len() > 1 && bytes[1] != b'/'));
+                }
+            }
+        });
     }
 }
