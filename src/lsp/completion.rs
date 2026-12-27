@@ -3144,3 +3144,147 @@ local \
         assert_eq!(ctx, expected);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_utils::with_any_utf8;
+    use tower_lsp::lsp_types::InsertTextFormat;
+
+    fn any_completion_item_kind_option() -> Option<CompletionItemKind> {
+        match kani::any::<u8>() {
+            0 => None,
+            1 => Some(CompletionItemKind::TEXT),
+            2 => Some(CompletionItemKind::FUNCTION),
+            3 => Some(CompletionItemKind::VARIABLE),
+            _ => Some(CompletionItemKind::KEYWORD),
+        }
+    }
+
+    fn any_insert_text_format_option() -> Option<InsertTextFormat> {
+        match kani::any::<u8>() {
+            0 => None,
+            1 => Some(InsertTextFormat::PLAIN_TEXT),
+            _ => Some(InsertTextFormat::SNIPPET),
+        }
+    }
+
+    /// Generates a zero-allocation `CompletionItem` for verifying `enrich_completion_item`.
+    ///
+    /// Symbolic value fields: `kind` (`None`/`TEXT`/`FUNCTION`/`VARIABLE`/`KEYWORD`),
+    /// `insert_text_format` (`None`/`PLAIN_TEXT`/`SNIPPET`), and `deprecated` (`Option<bool>`).
+    /// Representative presence-only symbolic fields (empty `String` when `Some`): `detail`
+    /// and `documentation`. All other fields (`insert_text`, `sort_text`, `filter_text`,
+    /// `text_edit`, `tags`, `label`, `data`, etc.) are fixed defaults to avoid redundant
+    /// `Vec`/`String` clone and drop overhead in CBMC.
+    fn any_completion_item_for_enrichment() -> CompletionItem {
+        #[allow(deprecated)]
+        CompletionItem {
+            detail: if kani::any() {
+                Some(String::new())
+            } else {
+                None
+            },
+            kind: any_completion_item_kind_option(),
+            documentation: if kani::any() {
+                Some(Documentation::String(String::new()))
+            } else {
+                None
+            },
+            insert_text_format: any_insert_text_format_option(),
+            deprecated: if kani::any() { Some(kani::any()) } else { None },
+            ..CompletionItem::default()
+        }
+    }
+
+    #[kani::proof]
+    #[allow(deprecated)]
+    fn kani_fast_enrich_completion_item_invariants() {
+        let mut target = any_completion_item_for_enrichment();
+        let source = any_completion_item_for_enrichment();
+
+        let orig_detail = target.detail.is_some();
+        let orig_kind = target.kind;
+        let orig_doc = target.documentation.is_some();
+        let orig_insert_fmt = target.insert_text_format;
+        let orig_deprecated = target.deprecated;
+
+        enrich_completion_item(&mut target, &source);
+
+        // 1. Presence monotonicity & missing-field fill for representative optional fields
+        assert_eq!(
+            target.detail.is_some(),
+            orig_detail || source.detail.is_some()
+        );
+        assert_eq!(
+            target.documentation.is_some(),
+            orig_doc || source.documentation.is_some()
+        );
+
+        // 2. Exact non-overwrite and missing-field fill for Copy fields
+        assert_eq!(
+            target.insert_text_format,
+            orig_insert_fmt.or(source.insert_text_format)
+        );
+        assert_eq!(target.deprecated, orig_deprecated.or(source.deprecated));
+
+        // 3. Exact `kind` upgrade precedence: None -> source.kind;
+        //    Some(TEXT) -> Some(non-TEXT); any existing non-TEXT is preserved.
+        let expected_kind = match (orig_kind, source.kind) {
+            (None, s) => s,
+            (Some(CompletionItemKind::TEXT), Some(s)) if s != CompletionItemKind::TEXT => Some(s),
+            (existing, _) => existing,
+        };
+        assert_eq!(target.kind, expected_kind);
+
+        // 4. Idempotence: enriching again with the same source changes no checked field.
+        let once_detail = target.detail.is_some();
+        let once_kind = target.kind;
+        let once_doc = target.documentation.is_some();
+        let once_insert_fmt = target.insert_text_format;
+        let once_deprecated = target.deprecated;
+
+        enrich_completion_item(&mut target, &source);
+
+        assert_eq!(target.detail.is_some(), once_detail);
+        assert_eq!(target.kind, once_kind);
+        assert_eq!(target.documentation.is_some(), once_doc);
+        assert_eq!(target.insert_text_format, once_insert_fmt);
+        assert_eq!(target.deprecated, once_deprecated);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn kani_fast_infer_completion_kind_invariants() {
+        with_any_utf8::<5>(|label| {
+            let kind = infer_completion_kind(label, None);
+            let bytes = label.as_bytes();
+            let mut has_dot = false;
+            let mut has_slash = false;
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'.' {
+                    has_dot = true;
+                } else if bytes[i] == b'/' {
+                    has_slash = true;
+                }
+                i += 1;
+            }
+
+            let expected = if label.starts_with('-') {
+                CompletionItemKind::KEYWORD
+            } else if label.starts_with('$') {
+                CompletionItemKind::VARIABLE
+            } else if label == "." || label == ".." || label == "~" || label.ends_with('/') {
+                CompletionItemKind::FOLDER
+            } else if has_dot {
+                CompletionItemKind::FILE
+            } else if has_slash {
+                CompletionItemKind::FOLDER
+            } else {
+                CompletionItemKind::TEXT
+            };
+            assert_eq!(kind, expected);
+        });
+    }
+}
