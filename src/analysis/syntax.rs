@@ -517,16 +517,129 @@ pub fn detect_heredoc_delimiter(line: &str) -> Option<String> {
     None
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BraceScanState {
+    depth: usize,
+    param_brace_depth: usize,
+    in_single_quote: bool,
+    in_double_quote: bool,
+    in_backtick: bool,
+}
+
+#[inline]
+fn is_comment_preceding_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b';' | b'&' | b'|' | b'(' | b')' | b'{')
+}
+
+/// Scans `line` starting at `start_col` (clamped upward to a valid UTF-8 char boundary),
+/// updating `state` for quotes, escapes, `${...}` parameter expansions, `#` comments,
+/// and `{`/`}` nesting.
+///
+/// Precondition: callers maintain `state.depth` bounded by total scanned input bytes,
+/// so increments cannot overflow `usize`.
+///
+/// Known limitations: without full command/pattern/command-substitution context tracking,
+/// `extended_glob` qualifiers (`(#...)`), word-position `{#}` / `\${#foo}`, and comments
+/// inside nested `${...$(... # })}` are not distinguished from comment starts.
+///
+/// Returns `(safe_start_col, Some(close_byte_end))` if `state.depth` drops from `> 0` to `0`
+/// at byte `close_byte_end - 1` (`}`), or `(safe_start_col, None)` otherwise.
+fn scan_brace_line(
+    line: &str,
+    start_col: usize,
+    state: &mut BraceScanState,
+) -> (usize, Option<usize>) {
+    let safe_start = line.ceil_char_boundary(start_col);
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut can_start_comment =
+        safe_start == 0 || is_comment_preceding_delim(bytes[safe_start - 1]);
+
+    let mut i = safe_start;
+    while i < len {
+        let b = bytes[i];
+
+        if b == b'\\' && !state.in_single_quote && i + 1 < len {
+            can_start_comment = false;
+            i += 2;
+            continue;
+        }
+
+        if state.in_single_quote {
+            if b == b'\'' {
+                state.in_single_quote = false;
+                can_start_comment = false;
+            }
+        } else if state.in_double_quote {
+            if b == b'"' {
+                state.in_double_quote = false;
+                can_start_comment = false;
+            }
+        } else if state.in_backtick {
+            if b == b'`' {
+                state.in_backtick = false;
+                can_start_comment = false;
+            }
+        } else {
+            match b {
+                b'\'' => {
+                    state.in_single_quote = true;
+                    can_start_comment = false;
+                }
+                b'"' => {
+                    state.in_double_quote = true;
+                    can_start_comment = false;
+                }
+                b'`' => {
+                    state.in_backtick = true;
+                    can_start_comment = false;
+                }
+                b'$' if i + 1 < len && bytes[i + 1] == b'{' => {
+                    state.depth += 1;
+                    state.param_brace_depth += 1;
+                    can_start_comment = false;
+                    i += 2;
+                    continue;
+                }
+                b'#' if state.param_brace_depth == 0 && can_start_comment => {
+                    // Comment starts; skip rest of line
+                    break;
+                }
+                b'{' => {
+                    state.depth += 1;
+                    if state.param_brace_depth > 0 {
+                        state.param_brace_depth += 1;
+                    }
+                    can_start_comment = true;
+                }
+                b'}' if state.depth > 0 => {
+                    if state.param_brace_depth > 0 {
+                        state.param_brace_depth -= 1;
+                    }
+                    state.depth -= 1;
+                    if state.depth == 0 {
+                        return (safe_start, Some(i + 1));
+                    }
+                    can_start_comment = false;
+                }
+                _ => {
+                    can_start_comment = is_comment_preceding_delim(b);
+                }
+            }
+        }
+        i += 1;
+    }
+
+    (safe_start, None)
+}
+
 /// Finds the closing `}` matching the opening `{` starting at `(open_line, open_byte_col)`.
 pub fn find_matching_closing_brace(
     lines: &[&str],
     open_line: usize,
     open_byte_col: usize,
 ) -> (usize, u32) {
-    let mut depth: usize = 0;
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut in_backtick = false;
+    let mut state = BraceScanState::default();
     let mut heredoc_delimiter: Option<String> = None;
 
     for (line_idx, line) in lines.iter().enumerate().skip(open_line) {
@@ -537,65 +650,22 @@ pub fn find_matching_closing_brace(
             continue;
         }
 
-        let bytes = line.as_bytes();
-        let len = bytes.len();
         let start_col = if line_idx == open_line {
             open_byte_col
         } else {
             0
         };
-
-        let mut i = start_col;
-        while i < len {
-            let b = bytes[i];
-
-            if b == b'\\' && !in_single_quote && i + 1 < len {
-                i += 2;
-                continue;
-            }
-
-            if in_single_quote {
-                if b == b'\'' {
-                    in_single_quote = false;
-                }
-            } else if in_double_quote {
-                if b == b'"' {
-                    in_double_quote = false;
-                }
-            } else if in_backtick {
-                if b == b'`' {
-                    in_backtick = false;
-                }
-            } else {
-                match b {
-                    b'\'' => in_single_quote = true,
-                    b'"' => in_double_quote = true,
-                    b'`' => in_backtick = true,
-                    b'#' => {
-                        // Comment starts; skip rest of line
-                        break;
-                    }
-                    b'{' => {
-                        depth += 1;
-                    }
-                    b'}' if depth > 0 => {
-                        depth -= 1;
-                        if depth == 0 {
-                            let end_u16 = byte_to_utf16_col(line, i + 1);
-                            return (line_idx, end_u16);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            i += 1;
+        let (safe_start, closed_end) = scan_brace_line(line, start_col, &mut state);
+        if let Some(end_byte) = closed_end {
+            let end_u16 = byte_to_utf16_col(line, end_byte);
+            return (line_idx, end_u16);
         }
 
-        if depth > 0
-            && !in_single_quote
-            && !in_double_quote
-            && !in_backtick
-            && let Some(delim) = detect_heredoc_delimiter(&line[start_col..])
+        if state.depth > 0
+            && !state.in_single_quote
+            && !state.in_double_quote
+            && !state.in_backtick
+            && let Some(delim) = detect_heredoc_delimiter(&line[safe_start..])
         {
             heredoc_delimiter = Some(delim);
         }
@@ -789,6 +859,93 @@ mod tests {
         assert_eq!(find_opening_brace(&lines, 7, 0), Some((7, 11)));
         assert_eq!(find_matching_closing_brace(&lines, 7, 11), (7, 12));
     }
+
+    #[test]
+    fn test_find_matching_closing_brace_non_char_boundary_and_oob_safety() {
+        // Mid-UTF-8-char `open_byte_col` (`あ` is bytes 0..3) must clamp safely without
+        // panicking and match the real closing brace rather than falling back to EOF.
+        assert_eq!(find_matching_closing_brace(&["あ{} tail"], 0, 1), (0, 3));
+        assert_eq!(find_matching_closing_brace(&["あ{} tail"], 0, 100), (0, 8));
+        assert_eq!(
+            find_matching_closing_brace(&["あ{", "echo hi", "} tail"], 0, 2),
+            (2, 1)
+        );
+        // Proves `detect_heredoc_delimiter(&line[safe_start..])` receives the clamped slice
+        // and skips the `}` inside the heredoc body.
+        assert_eq!(
+            find_matching_closing_brace(&["あ{ cat <<EOF", "}", "EOF", "}", "other"], 0, 1),
+            (3, 1)
+        );
+        assert_eq!(find_matching_closing_brace(&[], 0, 0), (0, 0));
+        assert_eq!(find_matching_closing_brace(&["fn() {}"], 5, 0), (0, 7));
+    }
+
+    #[test]
+    fn test_find_matching_closing_brace_param_expansions_and_comment_boundaries() {
+        let lines = vec![
+            "fn_a() {",
+            "  echo ${#arr}",
+            "  echo ${var#prefix}",
+            "  echo ${var:-{nested#ok}}",
+            "  echo ${var:-",
+            "    # not a comment }",
+            "  echo $#",
+            "  echo foo#bar",
+            r#"  echo a\{#b"#,
+            r#"  echo a\\#b"#,
+            r#"  echo \#\}"#,
+            r##"  echo "q"#r 'q'#r `echo hi`#r 's}t' `echo \}`"##,
+            "  { echo nested; }",
+            "}",
+            "other() { echo ok; }",
+        ];
+        assert_eq!(find_matching_closing_brace(&lines, 0, 7), (13, 1));
+        // Escaped `#` must not start a comment, so the following unescaped `}` closes `fn`.
+        assert_eq!(
+            find_matching_closing_brace(&[r#"fn() { echo \#}"#, "other"], 0, 5),
+            (0, 15)
+        );
+
+        // Real comments must still ignore closing braces on the same line.
+        assert_eq!(
+            find_matching_closing_brace(&["fn() { # } in comment", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["fn() {#} in comment", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["fn() { :;#} in comment", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["fn() { true &#}", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["fn() { true |#}", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["fn() { (#}", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["fn() { :\t#}", "}"], 0, 5),
+            (1, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&[r#"fn() { echo a\\ #}"#, "}"], 0, 5),
+            (1, 1)
+        );
+
+        // Leading stray closing brace before opening brace.
+        assert_eq!(
+            find_matching_closing_brace(&["} { echo ok; }"], 0, 0),
+            (0, 14)
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -885,6 +1042,122 @@ mod kani_proofs {
                     b'{' => assert_eq!(result, Some((0, start_col))),
                     b'#' => assert_eq!(result, None),
                     _ => {}
+                }
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn kani_fast_scan_brace_line_safety_and_invariants() {
+        with_any_utf8::<7>(|line| {
+            let start_col: usize = kani::any();
+            let initial_depth: usize = kani::any();
+            kani::assume(initial_depth <= 2);
+            let initial_param: usize = kani::any();
+            kani::assume(initial_param <= initial_depth);
+
+            let quote_mode: u8 = kani::any();
+            let initial_state = BraceScanState {
+                depth: initial_depth,
+                param_brace_depth: initial_param,
+                in_single_quote: quote_mode == 1,
+                in_double_quote: quote_mode == 2,
+                in_backtick: quote_mode == 3,
+            };
+            let mut state = initial_state;
+            let (safe_start, closed_end) = scan_brace_line(line, start_col, &mut state);
+
+            // 1. Panic-free UTF-8 char-boundary safety and ceiling minimality for
+            //    `&line[safe_start..]` (regression guard for `detect_heredoc_delimiter`).
+            assert!(safe_start <= line.len());
+            assert!(line.is_char_boundary(safe_start));
+            let _ = &line[safe_start..];
+            if start_col <= line.len() {
+                assert!(safe_start >= start_col);
+                let mut k = start_col;
+                while k < safe_start {
+                    assert!(!line.is_char_boundary(k));
+                    k += 1;
+                }
+            }
+            if start_col >= line.len() {
+                assert_eq!(safe_start, line.len());
+                assert_eq!(closed_end, None);
+                assert_eq!(state, initial_state);
+            }
+
+            // 2. Closed-brace return contract.
+            let bytes = line.as_bytes();
+            if let Some(end_byte) = closed_end {
+                assert!(safe_start < end_byte);
+                assert!(end_byte <= line.len());
+                assert!(line.is_char_boundary(end_byte));
+                assert_eq!(bytes[end_byte - 1], b'}');
+                assert_eq!(state.depth, 0);
+                assert_eq!(state.param_brace_depth, 0);
+                assert!(!state.in_single_quote && !state.in_double_quote && !state.in_backtick);
+            }
+
+            // 3. Inductive structural invariants preserved.
+            assert!(state.param_brace_depth <= state.depth);
+            let active_quotes = u8::from(state.in_single_quote)
+                + u8::from(state.in_double_quote)
+                + u8::from(state.in_backtick);
+            assert!(active_quotes <= 1);
+
+            // 4. Regression invariants for `${#<id>}`, multi-line `${...}`, mid-word `#`,
+            //    and real `#` comments.
+            if initial_state.depth == 1
+                && initial_state.param_brace_depth == 1
+                && !initial_state.in_single_quote
+                && !initial_state.in_double_quote
+                && !initial_state.in_backtick
+                && start_col == 0
+                && bytes.len() == 2
+                && bytes[0] == b'#'
+                && bytes[1] == b'}'
+            {
+                assert_eq!(closed_end, Some(2));
+                assert_eq!(state.depth, 0);
+                assert_eq!(state.param_brace_depth, 0);
+            }
+            if initial_state == BraceScanState::default() && start_col == 0 {
+                if bytes.first() == Some(&b'#') {
+                    assert_eq!(closed_end, None);
+                    assert_eq!(state, initial_state);
+                }
+                if bytes.len() == 7
+                    && bytes[0] == b'{'
+                    && bytes[1] == b'$'
+                    && bytes[2] == b'{'
+                    && bytes[3] == b'#'
+                    && (bytes[4].is_ascii_alphanumeric() || bytes[4] == b'_')
+                    && bytes[5] == b'}'
+                    && bytes[6] == b'}'
+                {
+                    assert_eq!(closed_end, Some(7));
+                    assert_eq!(state.depth, 0);
+                    assert_eq!(state.param_brace_depth, 0);
+                }
+                if bytes.len() == 5
+                    && bytes[0] == b'{'
+                    && (bytes[1].is_ascii_alphanumeric() || bytes[1] == b'_')
+                    && bytes[2] == b'#'
+                    && (bytes[3].is_ascii_alphanumeric() || bytes[3] == b'_')
+                    && bytes[4] == b'}'
+                {
+                    assert_eq!(closed_end, Some(5));
+                    assert_eq!(state.depth, 0);
+                }
+                if bytes.len() == 4
+                    && bytes[0] == b'{'
+                    && (bytes[1] == b' ' || bytes[1] == b'\t')
+                    && bytes[2] == b'#'
+                    && bytes[3] == b'}'
+                {
+                    assert_eq!(closed_end, None);
+                    assert_eq!(state.depth, 1);
                 }
             }
         });
