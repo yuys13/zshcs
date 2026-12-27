@@ -786,8 +786,6 @@ pub(crate) mod tests {
 
     #[test]
     fn test_expand_and_normalize_source_path_home_variants() {
-        static HOME_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = HOME_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let temp_home = tempdir().expect("temp_home");
         let home_path = temp_home.path();
         let home_lib = home_path.join("lib.zsh");
@@ -797,22 +795,8 @@ pub(crate) mod tests {
         let outside_file = outside_dir.path().join("outside.zsh");
         std::fs::write(&outside_file, "echo outside\n").unwrap();
 
-        let orig = std::env::var_os("HOME");
-        struct Restore(Option<std::ffi::OsString>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                unsafe {
-                    match &self.0 {
-                        Some(v) => std::env::set_var("HOME", v),
-                        None => std::env::remove_var("HOME"),
-                    }
-                }
-            }
-        }
-        let _restore = Restore(orig);
-        unsafe {
-            std::env::set_var("HOME", home_path);
-        }
+        let mut env = crate::test_utils::EnvLock::acquire();
+        env.set("HOME", home_path);
 
         let base_uri = Url::parse("file:///work/main.zsh").unwrap();
         assert_eq!(

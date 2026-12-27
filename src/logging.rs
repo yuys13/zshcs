@@ -67,45 +67,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::fmt::MakeWriter;
 
-    static ENV_MUTEX: Mutex<()> = Mutex::new(());
-
-    struct EnvVarGuard {
-        key: &'static str,
-        original: Option<std::ffi::OsString>,
-    }
-
-    impl EnvVarGuard {
-        fn set<V: AsRef<std::ffi::OsStr>>(key: &'static str, value: V) -> Self {
-            let original = std::env::var_os(key);
-            // SAFETY: Tests calling this hold ENV_MUTEX.
-            unsafe {
-                std::env::set_var(key, value);
-            }
-            Self { key, original }
-        }
-
-        fn remove(key: &'static str) -> Self {
-            let original = std::env::var_os(key);
-            // SAFETY: Tests calling this hold ENV_MUTEX.
-            unsafe {
-                std::env::remove_var(key);
-            }
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            // SAFETY: Tests calling this hold ENV_MUTEX.
-            unsafe {
-                match &self.original {
-                    Some(val) => std::env::set_var(self.key, val),
-                    None => std::env::remove_var(self.key),
-                }
-            }
-        }
-    }
-
     #[derive(Clone)]
     struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
 
@@ -150,16 +111,16 @@ mod tests {
 
     #[test]
     fn test_create_env_filter_reads_process_env() {
-        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let _zshcs_guard = EnvVarGuard::set("ZSHCS_LOG", "debug");
-        let _rust_guard = EnvVarGuard::remove("RUST_LOG");
+        let mut env = crate::test_utils::EnvLock::acquire();
+        env.set("ZSHCS_LOG", "debug");
+        env.remove("RUST_LOG");
         let filter = create_env_filter();
         assert_eq!(filter.to_string(), "debug");
     }
 
     #[test]
     fn test_init_logging_idempotent() {
-        let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let _env = crate::test_utils::EnvLock::acquire();
         // Calling init_logging multiple times should not panic
         init_logging();
         init_logging();
