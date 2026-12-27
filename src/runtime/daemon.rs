@@ -105,11 +105,40 @@ impl DaemonProcess {
     }
 }
 
+/// Finds the next maximal contiguous non-control byte range `[start, end)` in `input`
+/// at or after `from`, skipping ASCII control bytes (`0x00..=0x1F`, `0x7F`).
+fn next_sanitized_chunk(input: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut start = from;
+    while start < len && bytes[start].is_ascii_control() {
+        start += 1;
+    }
+    if start >= len {
+        return None;
+    }
+    let mut end = start;
+    while end < len && !bytes[end].is_ascii_control() {
+        end += 1;
+    }
+    Some((start, end))
+}
+
 /// Sanitizes an input string (completion prefix or working directory path) before sending it
 /// to the completion daemon over its line-based stdin protocol, stripping ASCII control characters
 /// (`0x00..=0x1F`, `0x7F`) such as `\0`, `\r`, `\n`, `\t`, and ZLE/PTY control sequences.
 pub fn sanitize_daemon_input(input: &str) -> String {
-    input.chars().filter(|c| !c.is_ascii_control()).collect()
+    let Some((start, end)) = next_sanitized_chunk(input, 0) else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(input.len() - start);
+    out.push_str(&input[start..end]);
+    let mut pos = end;
+    while let Some((start, end)) = next_sanitized_chunk(input, pos) {
+        out.push_str(&input[start..end]);
+        pos = end;
+    }
+    out
 }
 
 pub async fn run_completion_daemon(
@@ -315,6 +344,14 @@ mod tests {
         // Spaces, shell punctuation, Japanese, and emoji (including ZWJ) must be preserved
         let normal = "echo $HOME/${VAR} '~/path/file name.zsh' \"こんにちは\" 🎉🚀👨‍👩‍👧‍👦";
         assert_eq!(sanitize_daemon_input(normal), normal);
+
+        // Edge cases: empty input, all-control (zero allocation), leading control, and trailing control
+        assert_eq!(sanitize_daemon_input(""), "");
+        let controls_only = sanitize_daemon_input("\n\r");
+        assert_eq!(controls_only, "");
+        assert_eq!(controls_only.capacity(), 0);
+        assert_eq!(sanitize_daemon_input("\nabc"), "abc");
+        assert_eq!(sanitize_daemon_input("abc\n"), "abc");
     }
 
     #[tokio::test]
@@ -574,5 +611,67 @@ done
 
         drop(tx);
         let _ = daemon_handle.await;
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_utils::with_any_utf8;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_next_sanitized_chunk_invariants() {
+        with_any_utf8::<6>(|input| {
+            let bytes = input.as_bytes();
+            let from: usize = kani::any();
+            let res = next_sanitized_chunk(input, from);
+
+            match res {
+                Some((start, end)) => {
+                    // 1. Strict progress & bounds (proves loop termination in `sanitize_daemon_input`).
+                    assert!(from <= start);
+                    assert!(start < end);
+                    assert!(end <= bytes.len());
+
+                    // 2. Inductive UTF-8 boundary preservation (proves `&input[start..end]` never panics).
+                    if from <= input.len() && input.is_char_boundary(from) {
+                        assert!(input.is_char_boundary(start));
+                        assert!(input.is_char_boundary(end));
+                    }
+
+                    // 3. All skipped bytes in `from..start` are ASCII control bytes (no non-control dropped).
+                    let mut k = from;
+                    while k < start {
+                        let b = bytes[k];
+                        assert!(b < 0x20 || b == 0x7F);
+                        k += 1;
+                    }
+
+                    // 4. All kept bytes in `start..end` are non-control (no protocol injection).
+                    let mut m = start;
+                    while m < end {
+                        let b = bytes[m];
+                        assert!(b >= 0x20 && b != 0x7F);
+                        m += 1;
+                    }
+
+                    // 5. Maximality: chunk stops only at end-of-string or an ASCII control byte.
+                    if end < bytes.len() {
+                        let next_b = bytes[end];
+                        assert!(next_b < 0x20 || next_b == 0x7F);
+                    }
+                }
+                None => {
+                    // Completeness: every remaining byte from `from` onward is an ASCII control byte.
+                    let mut k = from;
+                    while k < bytes.len() {
+                        let b = bytes[k];
+                        assert!(b < 0x20 || b == 0x7F);
+                        k += 1;
+                    }
+                }
+            }
+        });
     }
 }
