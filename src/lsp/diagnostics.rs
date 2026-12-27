@@ -338,9 +338,9 @@ mod kani_proofs {
 
         with_any_utf8::<4>(|line0| {
             with_any_utf8::<4>(|line1| {
-                let all_lines = [line0, line1];
+                let all_lines = [line0, line1, line0];
                 let len: usize = kani::any();
-                kani::assume(len == 1 || len == 2);
+                kani::assume(len == 1 || len == 2 || len == 3);
                 let doc_lines = &all_lines[..len];
 
                 let range = calculate_diagnostic_range(doc_lines, line_num);

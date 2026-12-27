@@ -3157,6 +3157,8 @@ mod kani_proofs {
             1 => Some(CompletionItemKind::TEXT),
             2 => Some(CompletionItemKind::FUNCTION),
             3 => Some(CompletionItemKind::VARIABLE),
+            4 => Some(CompletionItemKind::FILE),
+            5 => Some(CompletionItemKind::FOLDER),
             _ => Some(CompletionItemKind::KEYWORD),
         }
     }
@@ -3169,16 +3171,49 @@ mod kani_proofs {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum DocTag {
+        String,
+        PlainText,
+        Markdown,
+    }
+
+    fn any_documentation_option() -> Option<Documentation> {
+        match kani::any::<u8>() {
+            0 => None,
+            1 => Some(Documentation::String(String::new())),
+            2 => Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::PlainText,
+                value: String::new(),
+            })),
+            _ => Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: String::new(),
+            })),
+        }
+    }
+
+    fn doc_tag(doc: &Option<Documentation>) -> Option<DocTag> {
+        match doc {
+            None => None,
+            Some(Documentation::String(_)) => Some(DocTag::String),
+            Some(Documentation::MarkupContent(m)) if m.kind == MarkupKind::PlainText => {
+                Some(DocTag::PlainText)
+            }
+            Some(Documentation::MarkupContent(_)) => Some(DocTag::Markdown),
+        }
+    }
+
     /// Generates a zero-allocation `CompletionItem` for verifying `enrich_completion_item`.
     ///
-    /// Symbolic value fields: `kind` (`None`/`TEXT`/`FUNCTION`/`VARIABLE`/`KEYWORD`),
-    /// `insert_text_format` (`None`/`PLAIN_TEXT`/`SNIPPET`), and `deprecated` (`Option<bool>`).
-    /// Representative presence-only symbolic fields (empty `String` when `Some`): `detail`
-    /// and `documentation`. All other fields (`insert_text`, `sort_text`, `filter_text`,
-    /// `text_edit`, `tags`, `label`, `data`, etc.) are fixed defaults to avoid redundant
-    /// `Vec`/`String` clone and drop overhead in CBMC.
+    /// Symbolic value fields: `kind` (`None`/`TEXT`/`FUNCTION`/`VARIABLE`/`FILE`/`FOLDER`/`KEYWORD`),
+    /// `documentation` (`None` and 3 zero-allocation variants), `insert_text_format`
+    /// (`None`/`PLAIN_TEXT`/`SNIPPET`), and `deprecated` (`Option<bool>`).
+    /// Representative presence-only symbolic field (empty `String` when `Some`): `detail`.
+    /// All other fields (`insert_text`, `sort_text`, `filter_text`, `text_edit`, `tags`,
+    /// `label`, `data`, etc.) are fixed defaults to avoid redundant `Vec`/`String` clone
+    /// and drop overhead in CBMC.
     fn any_completion_item_for_enrichment() -> CompletionItem {
-        #[allow(deprecated)]
         CompletionItem {
             detail: if kani::any() {
                 Some(String::new())
@@ -3186,11 +3221,7 @@ mod kani_proofs {
                 None
             },
             kind: any_completion_item_kind_option(),
-            documentation: if kani::any() {
-                Some(Documentation::String(String::new()))
-            } else {
-                None
-            },
+            documentation: any_documentation_option(),
             insert_text_format: any_insert_text_format_option(),
             deprecated: if kani::any() { Some(kani::any()) } else { None },
             ..CompletionItem::default()
@@ -3198,30 +3229,27 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[allow(deprecated)]
     fn kani_fast_enrich_completion_item_invariants() {
         let mut target = any_completion_item_for_enrichment();
         let source = any_completion_item_for_enrichment();
 
         let orig_detail = target.detail.is_some();
         let orig_kind = target.kind;
-        let orig_doc = target.documentation.is_some();
+        let orig_doc = doc_tag(&target.documentation);
+        let source_doc = doc_tag(&source.documentation);
         let orig_insert_fmt = target.insert_text_format;
         let orig_deprecated = target.deprecated;
 
         enrich_completion_item(&mut target, &source);
 
-        // 1. Presence monotonicity & missing-field fill for representative optional fields
+        // 1. Presence monotonicity & missing-field fill for representative `detail`
         assert_eq!(
             target.detail.is_some(),
             orig_detail || source.detail.is_some()
         );
-        assert_eq!(
-            target.documentation.is_some(),
-            orig_doc || source.documentation.is_some()
-        );
 
-        // 2. Exact non-overwrite and missing-field fill for Copy fields
+        // 2. Exact non-overwrite and missing-field fill for `documentation` and `Copy` fields
+        assert_eq!(doc_tag(&target.documentation), orig_doc.or(source_doc));
         assert_eq!(
             target.insert_text_format,
             orig_insert_fmt.or(source.insert_text_format)
@@ -3240,7 +3268,7 @@ mod kani_proofs {
         // 4. Idempotence: enriching again with the same source changes no checked field.
         let once_detail = target.detail.is_some();
         let once_kind = target.kind;
-        let once_doc = target.documentation.is_some();
+        let once_doc = doc_tag(&target.documentation);
         let once_insert_fmt = target.insert_text_format;
         let once_deprecated = target.deprecated;
 
@@ -3248,16 +3276,23 @@ mod kani_proofs {
 
         assert_eq!(target.detail.is_some(), once_detail);
         assert_eq!(target.kind, once_kind);
-        assert_eq!(target.documentation.is_some(), once_doc);
+        assert_eq!(doc_tag(&target.documentation), once_doc);
         assert_eq!(target.insert_text_format, once_insert_fmt);
         assert_eq!(target.deprecated, once_deprecated);
     }
 
+    /// Verifies `infer_completion_kind` classification invariants over arbitrary valid UTF-8
+    /// labels (`<= 5` bytes).
+    ///
+    /// Arbitrary symbolic `detail` strings are excluded from Tier 1 because
+    /// `d.to_ascii_lowercase()` plus 14 substring `contains` checks blow up CBMC;
+    /// instead this proof covers `detail = None`, `detail = Some("")` (fallback path),
+    /// and `detail = Some("alias")` under prefix/special-label precedence (`FUNCTION`
+    /// is disjoint from `KEYWORD`/`VARIABLE`/`FOLDER`).
     #[kani::proof]
     #[kani::unwind(7)]
     fn kani_fast_infer_completion_kind_invariants() {
         with_any_utf8::<5>(|label| {
-            let kind = infer_completion_kind(label, None);
             let bytes = label.as_bytes();
             let mut has_dot = false;
             let mut has_slash = false;
@@ -3270,6 +3305,13 @@ mod kani_proofs {
                 }
                 i += 1;
             }
+
+            let is_prefix_or_special = label.starts_with('-')
+                || label.starts_with('$')
+                || label == "."
+                || label == ".."
+                || label == "~"
+                || label.ends_with('/');
 
             let expected = if label.starts_with('-') {
                 CompletionItemKind::KEYWORD
@@ -3284,7 +3326,12 @@ mod kani_proofs {
             } else {
                 CompletionItemKind::TEXT
             };
-            assert_eq!(kind, expected);
+
+            assert_eq!(infer_completion_kind(label, None), expected);
+            assert_eq!(infer_completion_kind(label, Some("")), expected);
+            if is_prefix_or_special {
+                assert_eq!(infer_completion_kind(label, Some("alias")), expected);
+            }
         });
     }
 }
