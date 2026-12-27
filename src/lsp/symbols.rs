@@ -1,8 +1,19 @@
-use tower_lsp::lsp_types::{DocumentSymbol, SymbolKind, Url};
+use tower_lsp::lsp_types::{DocumentSymbol, Range, SymbolKind, Url};
 
 use crate::analysis::model::DocumentIndex;
 use crate::analysis::parser::parse_document;
 use crate::analysis::syntax::range_contains;
+
+/// Orders symbol ranges by start position ascending, then end position descending
+/// so enclosing symbols sort before nested symbols.
+fn compare_symbol_ranges(a: &Range, b: &Range) -> std::cmp::Ordering {
+    a.start
+        .line
+        .cmp(&b.start.line)
+        .then(a.start.character.cmp(&b.start.character))
+        .then(b.end.line.cmp(&a.end.line))
+        .then(b.end.character.cmp(&a.end.character))
+}
 
 /// Builds a hierarchical `DocumentSymbol` tree from a flat list of extracted symbols.
 fn build_symbol_tree(mut symbols: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
@@ -11,21 +22,7 @@ fn build_symbol_tree(mut symbols: Vec<DocumentSymbol>) -> Vec<DocumentSymbol> {
     // 2. By start character ascending
     // 3. By end line descending (enclosing symbols first)
     // 4. By end character descending
-    symbols.sort_by(|a, b| {
-        let cmp_start_line = a.range.start.line.cmp(&b.range.start.line);
-        if cmp_start_line != std::cmp::Ordering::Equal {
-            return cmp_start_line;
-        }
-        let cmp_start_char = a.range.start.character.cmp(&b.range.start.character);
-        if cmp_start_char != std::cmp::Ordering::Equal {
-            return cmp_start_char;
-        }
-        let cmp_end_line = b.range.end.line.cmp(&a.range.end.line);
-        if cmp_end_line != std::cmp::Ordering::Equal {
-            return cmp_end_line;
-        }
-        b.range.end.character.cmp(&a.range.end.character)
-    });
+    symbols.sort_by(|a, b| compare_symbol_ranges(&a.range, &b.range));
 
     let mut root: Vec<DocumentSymbol> = Vec::new();
     let mut stack: Vec<DocumentSymbol> = Vec::new();
@@ -568,5 +565,46 @@ done
         for sym in &symbols {
             assert_eq!(sym.kind, SymbolKind::VARIABLE);
         }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_utils::{any_range, is_innermost_ge};
+    use std::cmp::Ordering;
+
+    #[kani::proof]
+    fn kani_fast_compare_symbol_ranges_total_order_invariants() {
+        let a = any_range();
+        let b = any_range();
+        let c = any_range();
+
+        // 1. Reflexivity
+        assert_eq!(compare_symbol_ranges(&a, &a), Ordering::Equal);
+
+        // 2. Antisymmetry & identity of indiscernibles
+        let ab = compare_symbol_ranges(&a, &b);
+        let ba = compare_symbol_ranges(&b, &a);
+        assert_eq!(ab, ba.reverse());
+        assert_eq!(ab == Ordering::Equal, a == b);
+
+        // 3. Transitivity (required by `slice::sort_by` total-order contract)
+        let bc = compare_symbol_ranges(&b, &c);
+        let ac = compare_symbol_ranges(&a, &c);
+        if ab != Ordering::Greater && bc != Ordering::Greater {
+            assert_ne!(ac, Ordering::Greater);
+            if ab == Ordering::Less || bc == Ordering::Less {
+                assert_eq!(ac, Ordering::Less);
+            }
+        }
+
+        // 4. Nesting compatibility: strictly enclosing range sorts before nested range
+        if range_contains(&a, &b) && a != b {
+            assert_eq!(ab, Ordering::Less);
+        }
+
+        // 5. Exact duality with `is_innermost_ge`
+        assert_eq!(ab != Ordering::Greater, is_innermost_ge(b, a));
     }
 }

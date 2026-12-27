@@ -253,6 +253,23 @@ pub fn resolve_alias_defs<'a>(index: &'a DocumentIndex, name: &str) -> Vec<&'a A
     index.aliases.iter().filter(|a| a.name == name).collect()
 }
 
+/// Determines whether a matching variable definition in `var_enclosing_fn` is visible
+/// from `cursor_fn`, given `has_local_in_fn(fn_idx)` reporting whether `fn_idx` declares
+/// a function-local definition of the same variable name.
+fn is_variable_def_visible_in_scope(
+    var_enclosing_fn: Option<usize>,
+    cursor_fn: Option<usize>,
+    has_local_in_fn: impl Fn(usize) -> bool,
+) -> bool {
+    if let Some(cur_fn) = cursor_fn
+        && has_local_in_fn(cur_fn)
+    {
+        return var_enclosing_fn == Some(cur_fn);
+    }
+
+    !(var_enclosing_fn != cursor_fn && var_enclosing_fn.is_some_and(has_local_in_fn))
+}
+
 /// Resolves variable definitions matching `name` respecting function-local scoping at `cursor_pos`.
 pub fn resolve_variable_defs<'a>(
     index: &'a DocumentIndex,
@@ -272,25 +289,12 @@ pub fn resolve_variable_defs<'a>(
 
     let cursor_fn = cursor_pos.and_then(|pos| find_innermost_enclosing_function(index, pos));
 
-    if let Some(cur_fn) = cursor_fn
-        && local_fns.contains(&cur_fn)
-    {
-        let scoped: Vec<&VariableDef> = matches
-            .iter()
-            .copied()
-            .filter(|v| v.enclosing_fn == Some(cur_fn))
-            .collect();
-        if !scoped.is_empty() {
-            return scoped;
-        }
-    }
-
     matches
         .into_iter()
         .filter(|v| {
-            !(v.enclosing_fn != cursor_fn
-                && v.enclosing_fn
-                    .is_some_and(|enc_fn| local_fns.contains(&enc_fn)))
+            is_variable_def_visible_in_scope(v.enclosing_fn, cursor_fn, |fn_idx| {
+                local_fns.contains(&fn_idx)
+            })
         })
         .collect()
 }
@@ -400,6 +404,9 @@ fn_b() {
         // Inside fn_b: Y is not visible
         let y_in_b = resolve_variable_defs(&index, "Y", Some(Position::new(8, 11)));
         assert!(y_in_b.is_empty());
+
+        // Unknown variable name returns empty (match_count == 0)
+        assert!(resolve_variable_defs(&index, "UNKNOWN", None).is_empty());
     }
 
     #[test]
@@ -465,6 +472,10 @@ echo "$Y"
         let g_in_b = resolve_variable_defs(&index, "G", Some(Position::new(17, 11)));
         assert_eq!(g_in_b.len(), 1);
         assert_eq!(g_in_b[0].name_range.start.line, 9);
+
+        let g_in_a = resolve_variable_defs(&index, "G", Some(Position::new(10, 11)));
+        assert_eq!(g_in_a.len(), 1);
+        assert_eq!(g_in_a[0].name_range.start.line, 9);
     }
 
     #[test]
@@ -563,6 +574,88 @@ mod kani_proofs {
             None => {
                 for f in &index.functions {
                     assert!(!range_contains(&f.full_range, &target));
+                }
+            }
+        }
+    }
+
+    fn any_option_usize() -> Option<usize> {
+        if kani::any() { Some(kani::any()) } else { None }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_fast_resolve_variable_defs_scoping_invariants() {
+        // Model 3 matching variable definitions `(is_function_local, enclosing_fn)`
+        // over arbitrary `Option<usize>` function indices (including `0`, `usize::MAX`,
+        // equal/distinct scopes, and top-level `None`).
+        let defs: [(bool, Option<usize>); 3] = [
+            (kani::any(), any_option_usize()),
+            (kani::any(), any_option_usize()),
+            (kani::any(), any_option_usize()),
+        ];
+        let cursor_fn = any_option_usize();
+
+        // Mirror `local_fns.contains(&fn_idx)` from `resolve_variable_defs`.
+        let has_local = |fn_idx: usize| {
+            defs.iter()
+                .any(|&(is_local, enc)| is_local && enc == Some(fn_idx))
+        };
+
+        let vis = [
+            is_variable_def_visible_in_scope(defs[0].1, cursor_fn, has_local),
+            is_variable_def_visible_in_scope(defs[1].1, cursor_fn, has_local),
+            is_variable_def_visible_in_scope(defs[2].1, cursor_fn, has_local),
+        ];
+
+        // 1. Same-scope local declaration is always visible (proves that removing the
+        //    old `if !scoped.is_empty()` fallback in `resolve_variable_defs` is sound).
+        for (&(is_local, enc), &is_visible) in defs.iter().zip(&vis) {
+            if is_local && cursor_fn.is_some() && enc == cursor_fn {
+                assert!(is_visible);
+            }
+        }
+
+        // 2. Shadowing exclusivity: if any def declares a local in `cursor_fn`,
+        //    ONLY defs inside `cursor_fn` are visible (globals and foreign functions
+        //    are shadowed; all same-function declarations and reassignments remain visible).
+        let cursor_has_local = cursor_fn.is_some_and(has_local);
+        if cursor_has_local {
+            for (&(_, enc), &is_visible) in defs.iter().zip(&vis) {
+                assert_eq!(is_visible, enc == cursor_fn);
+            }
+        } else {
+            // 3. Global and non-local preservation when cursor scope has no local:
+            //    - Top-level defs (`None`) are always visible.
+            //    - Defs in `cursor_fn` itself are always visible.
+            //    - Defs in any function without a local declaration (e.g. `typeset -g`,
+            //      `export`, implicit globals) are visible.
+            for (&(_, enc), &is_visible) in defs.iter().zip(&vis) {
+                match enc {
+                    None => assert!(is_visible),
+                    Some(fn_idx) if Some(fn_idx) == cursor_fn => assert!(is_visible),
+                    Some(fn_idx) if !has_local(fn_idx) => assert!(is_visible),
+                    Some(_) => {}
+                }
+            }
+        }
+
+        // 4. Non-leakage: a foreign function's local declaration AND any reassignment
+        //    in that same foreign function are never visible outside that function.
+        for (&(_, enc_i), &vis_i) in defs.iter().zip(&vis) {
+            for &(is_local_j, enc_j) in &defs {
+                if is_local_j && enc_j.is_some() && enc_j != cursor_fn && enc_i == enc_j {
+                    assert!(!vis_i);
+                }
+            }
+        }
+
+        // 5. Scope-equivalence: any two matching defs in the same enclosing scope
+        //    receive identical visibility.
+        for (&(_, enc_i), &vis_i) in defs.iter().zip(&vis) {
+            for (&(_, enc_j), &vis_j) in defs.iter().zip(&vis) {
+                if enc_i == enc_j {
+                    assert_eq!(vis_i, vis_j);
                 }
             }
         }
