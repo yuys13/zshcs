@@ -588,9 +588,11 @@ AFTER=4
                 make_var_def("DANGLING_LOCAL", 1, true, Some(0)),
                 make_var_def("DANGLING_LOCAL", 2, false, Some(0)),
                 make_var_def("MAX_LOCAL", 3, true, Some(usize::MAX)),
-                make_var_def("DANGLING_GLOBAL", 4, false, Some(0)),
-                make_var_def("TOP", 5, false, None),
-                make_var_def("TOP_LOCAL_NONE", 6, true, None),
+                make_var_def("MAX_LOCAL", 4, false, Some(usize::MAX)),
+                make_var_def("TOP", 5, true, Some(0)),
+                make_var_def("DANGLING_GLOBAL", 6, false, Some(0)),
+                make_var_def("TOP", 7, false, None),
+                make_var_def("TOP_LOCAL_NONE", 8, true, None),
             ],
             ..DocumentIndex::default()
         };
@@ -606,24 +608,26 @@ AFTER=4
             functions: vec![FunctionDef {
                 name: "fn_a".to_string(),
                 name_range: Range::new(Position::new(1, 0), Position::new(1, 4)),
-                full_range: Range::new(Position::new(1, 0), Position::new(5, 1)),
+                full_range: Range::new(Position::new(1, 0), Position::new(7, 1)),
                 signature: "fn_a()".to_string(),
                 doc_comment: None,
                 parent_fn: None,
             }],
             variables: vec![
                 make_var_def("TOP", 0, false, None),
-                make_var_def("IN_SCOPE", 2, true, Some(0)),
-                make_var_def("OOB_LOCAL", 3, true, Some(1)),
-                make_var_def("OOB_LOCAL", 4, false, Some(1)),
+                make_var_def("IN_SCOPE", 2, true, Some(1)),
+                make_var_def("IN_SCOPE", 3, true, Some(0)),
+                make_var_def("TOP", 4, true, Some(1)),
+                make_var_def("OOB_LOCAL", 5, true, Some(1)),
+                make_var_def("OOB_LOCAL", 6, false, Some(1)),
             ],
             ..DocumentIndex::default()
         };
-        let syms_inside = visible_symbols_at(&single_fn_index, Position::new(5, 0));
+        let syms_inside = visible_symbols_at(&single_fn_index, Position::new(7, 0));
         let inside_names: Vec<&str> = syms_inside.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(inside_names, vec!["TOP", "fn_a", "IN_SCOPE"]);
 
-        let syms_outside = visible_symbols_at(&single_fn_index, Position::new(6, 0));
+        let syms_outside = visible_symbols_at(&single_fn_index, Position::new(8, 0));
         let outside_names: Vec<&str> = syms_outside.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(outside_names, vec!["TOP", "fn_a"]);
     }
@@ -792,7 +796,6 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(4)]
     fn kani_fast_visible_variable_classification_safety_and_invariants() {
         let functions = [
             any_function_def_with_full_range(),
@@ -828,7 +831,10 @@ mod kani_proofs {
             name_end,
             is_function_local,
             enclosing_fn,
-            |_| already_out_of_scope,
+            |idx| {
+                assert_eq!(Some(idx), enclosing_fn);
+                already_out_of_scope
+            },
         );
         if !pos_le(name_end, cursor_pos) {
             assert_eq!(decision, LocalVarVisibility::Hidden);
@@ -879,7 +885,8 @@ mod kani_proofs {
         if pos_le(name_end_2, cursor_pos)
             && let Some(f2) = enc_2
             && Some(f2) != out_of_scope_fn
-            && !is_local_2
+            && (!is_local_2
+                || (f2 < fn_len && range_contains(&fn_slice[f2].full_range, &cursor_range)))
         {
             assert_eq!(d2, LocalVarVisibility::Visible);
         }
