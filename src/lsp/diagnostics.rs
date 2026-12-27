@@ -320,3 +320,48 @@ mod tests {
         assert_eq!(msg3, "fatal syntax error");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::analysis::syntax::byte_to_utf16_col;
+    use crate::kani_utils::with_any_utf8;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_calculate_diagnostic_range_invariants() {
+        let line_num: u32 = kani::any();
+        assert_eq!(
+            calculate_diagnostic_range(&[], line_num),
+            Range::new(Position::new(0, 0), Position::new(0, 0))
+        );
+
+        with_any_utf8::<4>(|line0| {
+            with_any_utf8::<4>(|line1| {
+                let all_lines = [line0, line1, line0];
+                let len: usize = kani::any();
+                kani::assume(len == 1 || len == 2 || len == 3);
+                let doc_lines = &all_lines[..len];
+
+                let range = calculate_diagnostic_range(doc_lines, line_num);
+
+                let expected_idx = if line_num == 0 {
+                    0usize
+                } else {
+                    ((line_num - 1) as usize).min(len - 1)
+                };
+                let selected = doc_lines[expected_idx];
+
+                assert_eq!(range.start.line, expected_idx as u32);
+                assert_eq!(range.end.line, expected_idx as u32);
+                assert_eq!(range.start.character, 0);
+                assert_eq!(
+                    range.end.character,
+                    byte_to_utf16_col(selected, selected.len())
+                );
+                assert!(range.end.character <= selected.len() as u32);
+                assert_eq!(range.end.character == 0, selected.is_empty());
+            });
+        });
+    }
+}
