@@ -1118,6 +1118,19 @@ fn_a() {
             "Expected single-quoted path, got: {paths:?}"
         );
     }
+
+    #[test]
+    fn test_parse_document_does_not_split_mid_word_braces() {
+        let index =
+            parse_document("local x=\\${a=b}\necho {y=1,z=2}; bar=3\nfoo(){local inner=4;}\n");
+        let var_names: Vec<&str> = index.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(var_names, vec!["x", "bar", "inner"]);
+
+        let fn_names: Vec<&str> = index.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(fn_names, vec!["foo"]);
+        assert!(index.variables[2].is_function_local);
+        assert_eq!(index.variables[2].enclosing_fn, Some(0));
+    }
 }
 
 #[cfg(kani)]
