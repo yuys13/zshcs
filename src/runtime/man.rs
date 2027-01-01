@@ -19,7 +19,8 @@ pub enum ManPageResult {
 
 /// Compacts `buf` in place by removing all ANSI CSI sequences (`\x1b[...<0x40..=0x7E>` or
 /// truncated `\x1b[...`), including sequences reconstructed when stripping an inner CSI exposes
-/// a preceding `\x1b` next to `[`.
+/// a preceding `\x1b` next to `[`. An embedded `\x1b` inside an interrupted CSI cancels it and
+/// restarts escape parsing per ECMA-48/VT100.
 ///
 /// Returns the compacted length `new_len <= buf.len()`. `buf[..new_len]` contains no adjacent
 /// `('\x1b', '[')` pair.
@@ -31,7 +32,11 @@ fn strip_ansi_csi_in_place(buf: &mut [char]) -> usize {
     while read < buf.len() {
         let c = buf[read];
         if in_csi {
-            if matches!(c, '@'..='~') {
+            if c == '\x1b' {
+                buf[write] = c;
+                write += 1;
+                in_csi = false;
+            } else if matches!(c, '@'..='~') {
                 in_csi = false;
             }
         } else if c == '[' && write > 0 && buf[write - 1] == '\x1b' {
@@ -553,6 +558,8 @@ mod tests {
         // ECMA-48 non-alphabetic CSI final bytes (direct and backspace-reconstructed)
         assert_eq!(clean_man_text("\x1b[200~hello\x1b[201~"), "hello");
         assert_eq!(clean_man_text("\x1ba\x08[2@hi"), "hi");
+        // Interrupted CSI canceled by embedded ESC starting a new CSI
+        assert_eq!(clean_man_text("\x1b[1\x1b[31mhi"), "hi");
     }
 
     #[test]
@@ -610,6 +617,23 @@ mod tests {
         let mut bracket_final: Vec<char> = "\x1b[1[hi".chars().collect();
         let n = strip_ansi_csi_in_place(&mut bracket_final);
         assert_eq!(&bracket_final[..n], &['h', 'i']);
+
+        // Interrupted CSI canceled by embedded ESC
+        let mut interrupted_empty: Vec<char> = "\x1b[1\x1b[2m".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut interrupted_empty);
+        assert_eq!(n, 0);
+
+        let mut interrupted_text: Vec<char> = "\x1b[1\x1b[31mhi".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut interrupted_text);
+        assert_eq!(&interrupted_text[..n], &['h', 'i']);
+
+        let mut interrupted_nested: Vec<char> = "\x1b[1\x1b\x1b[31m[32mhi".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut interrupted_nested);
+        assert_eq!(&interrupted_nested[..n], &['h', 'i']);
+
+        let mut interrupted_trunc: Vec<char> = "\x1b[1\x1b[1".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut interrupted_trunc);
+        assert_eq!(n, 0);
     }
 
     #[test]
