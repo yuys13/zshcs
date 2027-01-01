@@ -1483,7 +1483,7 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
-    use crate::kani_utils::{any_range, with_any_utf8};
+    use crate::kani_utils::{any_position, any_range, with_any_utf8};
 
     #[kani::proof]
     #[kani::unwind(11)]
@@ -1572,6 +1572,54 @@ mod kani_proofs {
                     // 4. Completeness: valid non-inverted in-bounds ranges are never falsely rejected.
                     assert!(is_inverted || range.end.line > newline_count);
                 }
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn kani_deep_position_to_byte_offset_multiline_monotonicity() {
+        with_any_utf8::<10>(|text| {
+            let bytes = text.as_bytes();
+            let mut newline_count: u32 = 0;
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    newline_count += 1;
+                }
+                i += 1;
+            }
+
+            assert_eq!(position_to_byte_offset(text, Position::new(0, 0)), Some(0));
+
+            let check_offset = |pos: Position, res: Option<usize>| match res {
+                Some(off) => {
+                    assert!(pos.line <= newline_count);
+                    assert!(off <= text.len());
+                    assert!(text.is_char_boundary(off));
+                    assert!(
+                        !(off > 0
+                            && off < bytes.len()
+                            && bytes[off - 1] == b'\r'
+                            && bytes[off] == b'\n')
+                    );
+                }
+                None => {
+                    assert!(pos.line > newline_count);
+                }
+            };
+
+            let p1 = any_position();
+            let p2 = any_position();
+            let r1 = position_to_byte_offset(text, p1);
+            let r2 = position_to_byte_offset(text, p2);
+            check_offset(p1, r1);
+            check_offset(p2, r2);
+
+            if (p1.line, p1.character) <= (p2.line, p2.character)
+                && let (Some(o1), Some(o2)) = (r1, r2)
+            {
+                assert!(o1 <= o2);
             }
         });
     }
