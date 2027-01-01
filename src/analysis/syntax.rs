@@ -1500,6 +1500,8 @@ mod tests {
         assert_eq!(find_opening_brace(&[r"fn $'\\' {"], 0, 0), Some((0, 9)));
         assert_eq!(find_opening_brace(&[r"fn $'#{' {"], 0, 0), Some((0, 9)));
         assert_eq!(find_opening_brace(&[r"fn \$'\' {"], 0, 0), Some((0, 9)));
+        // Real Zsh lexes `$$'` as PID `$$` plus ANSI-C `$'...'` quoting
+        assert_eq!(find_opening_brace(&[r"fn $$'\'{' {"], 0, 0), Some((0, 11)));
         assert_eq!(find_opening_brace(&[r"fn $'\'{"], 0, 0), None);
         assert_eq!(
             find_opening_brace(&["echo $'unclosed", "{", "'"], 0, 0),
@@ -1592,6 +1594,9 @@ mod tests {
         assert_eq!(find_opening_brace(&["foo() ; (echo hi)", "{"], 0, 3), None);
         assert_eq!(find_opening_brace(&["foo() ; $(echo hi)", "{"], 0, 3), None);
         assert_eq!(find_opening_brace(&["foo() ; '{a}'", "{"], 0, 3), None);
+        assert_eq!(find_opening_brace(&[r#"foo() ; "{a}""#, "{"], 0, 3), None);
+        assert_eq!(find_opening_brace(&["foo() ; `{a}`", "{"], 0, 3), None);
+        assert_eq!(find_opening_brace(&["foo() ; $'{a}'", "{"], 0, 3), None);
         assert_eq!(find_opening_brace(&[r"foo() ; \ ", "{"], 0, 3), None);
         assert_eq!(
             find_opening_brace(&["foo() ; echo a; bar() { echo b; }"], 0, 3),
