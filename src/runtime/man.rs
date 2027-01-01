@@ -17,74 +17,114 @@ pub enum ManPageResult {
     Error(String),
 }
 
+/// Compacts `buf` in place by removing all ANSI CSI sequences (`\x1b[...<ascii_alpha>` or
+/// truncated `\x1b[...`), including sequences reconstructed when stripping an inner CSI exposes
+/// a preceding `\x1b` next to `[`.
+///
+/// Returns the compacted length `new_len <= buf.len()`. `buf[..new_len]` contains no adjacent
+/// `('\x1b', '[')` pair.
+fn strip_ansi_csi_in_place(buf: &mut [char]) -> usize {
+    let mut read = 0;
+    let mut write = 0;
+    let mut in_csi = false;
+
+    while read < buf.len() {
+        let c = buf[read];
+        if in_csi {
+            if c.is_ascii_alphabetic() {
+                in_csi = false;
+            }
+        } else if c == '[' && write > 0 && buf[write - 1] == '\x1b' {
+            write -= 1;
+            in_csi = true;
+        } else {
+            buf[write] = c;
+            write += 1;
+        }
+        read += 1;
+    }
+
+    write
+}
+
+/// Normalizes Unicode dashes and non-breaking spaces commonly emitted by `groff`/`man`.
+fn normalize_man_char(c: char) -> char {
+    match c {
+        '\u{2212}' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' => '-',
+        '\u{00a0}' => ' ',
+        _ => c,
+    }
+}
+
+/// Merges an incoming character over an existing cell during `col -b` overstrike emulation.
+///
+/// A non-underscore character overwrites `'_'`, while `'_'` preserves an existing non-underscore
+/// character (underlined text). Any other pair replaces the cell with `incoming`.
+fn merge_overstrike_char(existing: char, incoming: char) -> char {
+    if existing != '_' && incoming == '_' {
+        existing
+    } else {
+        incoming
+    }
+}
+
+/// Cleans a single line of raw manual page characters in three stages:
+/// 1. Strips ANSI CSI sequences so zero-width escapes do not distort columns, tabs, or CR/FF resets.
+/// 2. Resolves backspace/CR/FF overstrikes, tab stops, and Unicode dashes/NBSP into `out`.
+/// 3. Strips any ANSI CSI sequences reconstructed by overstrikes (e.g., `\x1ba\x08[31mhi`).
+///
+/// Callers should size `out` to at least `input.len() + 7 * tab_count` to avoid truncation.
+/// Returns the cleaned length `final_len <= out.len()`.
+fn clean_man_line_chars(input: &mut [char], out: &mut [char]) -> usize {
+    let pre_len = strip_ansi_csi_in_place(input);
+
+    let mut out_len: usize = 0;
+    let mut col: usize = 0;
+    let mut i = 0;
+
+    while i < pre_len {
+        let c = input[i];
+        if c == '\x08' {
+            col = col.saturating_sub(1);
+        } else if c == '\t' {
+            let tab_stop = (col / 8 + 1) * 8;
+            while col < tab_stop && col < out.len() {
+                out[col] = ' ';
+                col += 1;
+                if col > out_len {
+                    out_len = col;
+                }
+            }
+        } else if c == '\r' || c == '\x0c' {
+            col = 0;
+        } else if col < out.len() {
+            let norm_c = normalize_man_char(c);
+            if col < out_len {
+                out[col] = merge_overstrike_char(out[col], norm_c);
+            } else {
+                out[col] = norm_c;
+                out_len = col + 1;
+            }
+            col += 1;
+        }
+        i += 1;
+    }
+
+    strip_ansi_csi_in_place(&mut out[..out_len])
+}
+
 /// Cleans raw manual page output by removing backspace overstrikes and ANSI escapes.
 pub fn clean_man_text(raw: &str) -> String {
     let mut cleaned = String::with_capacity(raw.len());
 
     for line in raw.lines() {
-        // Strip ANSI escape sequences first
-        let mut chars = Vec::with_capacity(line.len());
-        let line_chars: Vec<char> = line.chars().collect();
-        let mut i = 0;
-        while i < line_chars.len() {
-            if line_chars[i] == '\x1b' && i + 1 < line_chars.len() && line_chars[i + 1] == '[' {
-                i += 2;
-                while i < line_chars.len() && !line_chars[i].is_ascii_alphabetic() {
-                    i += 1;
-                }
-                if i < line_chars.len() {
-                    i += 1;
-                }
-                continue;
-            }
-            chars.push(line_chars[i]);
-            i += 1;
-        }
+        let mut chars: Vec<char> = line.chars().collect();
+        let tab_count = chars.iter().filter(|&&c| c == '\t').count();
+        let max_out_len = chars.len().saturating_add(tab_count.saturating_mul(7));
+        let mut line_buf = vec!['\0'; max_out_len];
 
-        // Apply backspace and overstrike resolution (col -b emulation)
-        let mut line_buf: Vec<char> = Vec::with_capacity(chars.len());
-        let mut col: usize = 0;
-
-        for c in chars {
-            if c == '\x08' {
-                col = col.saturating_sub(1);
-            } else if c == '\t' {
-                let tab_stop = (col / 8 + 1) * 8;
-                while col < tab_stop {
-                    if col < line_buf.len() {
-                        line_buf[col] = ' ';
-                    } else {
-                        line_buf.push(' ');
-                    }
-                    col += 1;
-                }
-            } else if c == '\r' || c == '\x0c' {
-                col = 0;
-            } else {
-                let norm_c = match c {
-                    '\u{2212}' => '-', // Unicode minus sign
-                    '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' => '-',
-                    '\u{00a0}' => ' ', // Non-breaking space
-                    _ => c,
-                };
-
-                if col < line_buf.len() {
-                    if line_buf[col] == '_' && norm_c != '_' {
-                        line_buf[col] = norm_c;
-                    } else if line_buf[col] != '_' && norm_c == '_' {
-                        // preserve existing non-underscore character
-                    } else {
-                        line_buf[col] = norm_c;
-                    }
-                } else {
-                    while line_buf.len() < col {
-                        line_buf.push(' ');
-                    }
-                    line_buf.push(norm_c);
-                }
-                col += 1;
-            }
-        }
+        let final_len = clean_man_line_chars(&mut chars, &mut line_buf);
+        line_buf.truncate(final_len);
 
         let line_string: String = line_buf.into_iter().collect();
         cleaned.push_str(line_string.trim_end());
@@ -441,6 +481,79 @@ mod tests {
         // Multibyte overwrite
         let raw_overwrite = "あ\x08い";
         assert_eq!(clean_man_text(raw_overwrite), "い");
+    }
+
+    #[test]
+    fn test_clean_man_text_strips_ansi_reconstructed_by_overstrikes() {
+        // Backspace reconstructs CSI
+        assert_eq!(clean_man_text("\x1ba\x08[31mhi"), "hi");
+        // Underline overstrike reconstructs CSI
+        assert_eq!(clean_man_text("\x1b_\x08[31mhi"), "hi");
+        // CR overwrites col 0 with ESC before `[31m`
+        assert_eq!(clean_man_text("X[31mhi\r\x1b"), "hi");
+        // FF overwrites col 0 with ESC before `[31m`
+        assert_eq!(clean_man_text("X[31mhi\x0c\x1b"), "hi");
+        // Nested CSI reconstruction
+        assert_eq!(clean_man_text("\x1b\x1b[31m[32mhi"), "hi");
+        // Multi-level nested CSI
+        assert_eq!(clean_man_text("\x1b\x1b\x1b[1m[2m[3mhi"), "hi");
+        // Backspace + nested CSI
+        assert_eq!(clean_man_text("\x1b\x1ba\x08[31m[32mhi"), "hi");
+        // Truncated CSI reconstructed by backspace
+        assert_eq!(clean_man_text("abc\x1ba\x08[1"), "abc");
+        // Trailing spaces trimmed after post-overstrike CSI strip
+        assert_eq!(clean_man_text("hello  \x1ba\x08[0m"), "hello");
+    }
+
+    #[test]
+    fn test_clean_man_text_preserves_column_semantics_with_ansi() {
+        // Pre-overstrike ANSI does not shift tab stops
+        assert_eq!(clean_man_text("\x1b[1mhi\tbar"), "hi      bar");
+        // Pre-overstrike ANSI does not shift CR overwrite
+        assert_eq!(clean_man_text("\x1b[1mhello\rworld"), "world");
+        // Trailing ANSI before CR does not leak `[0m`
+        assert_eq!(clean_man_text("hi\x1b[0m\rbye"), "bye");
+        // Backspace after ANSI targets visible char
+        assert_eq!(clean_man_text("hello\x1b[0m\x08!"), "hell!");
+        // Pre-existing + reconstructed ANSI
+        assert_eq!(clean_man_text("\x1b[1m\x1ba\x08[31mhi\x1b[0m"), "hi");
+        // Tab overwrites existing cells after CR
+        assert_eq!(clean_man_text("abcdefgh\r\tx"), "        x");
+        // Stray non-CSI ESC preserved without corruption
+        assert_eq!(clean_man_text("a\x1bb"), "a\x1bb");
+    }
+
+    #[test]
+    fn test_clean_man_line_chars_truncates_safely_when_output_buffer_is_small() {
+        let mut tab_input: Vec<char> = "a\tb".chars().collect();
+        let mut small = ['\0'; 4];
+        assert_eq!(clean_man_line_chars(&mut tab_input, &mut small), 4);
+        assert_eq!(small, ['a', ' ', ' ', ' ']);
+
+        let mut plain_input: Vec<char> = "abcdef".chars().collect();
+        let mut small3 = ['\0'; 3];
+        assert_eq!(clean_man_line_chars(&mut plain_input, &mut small3), 3);
+        assert_eq!(small3, ['a', 'b', 'c']);
+
+        // Direct strip_ansi_csi_in_place checks
+        let mut empty: [char; 0] = [];
+        assert_eq!(strip_ansi_csi_in_place(&mut empty), 0);
+
+        let mut no_esc: Vec<char> = "hello".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut no_esc);
+        assert_eq!(&no_esc[..n], &['h', 'e', 'l', 'l', 'o']);
+
+        let mut single: Vec<char> = "a\x1b[31mb".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut single);
+        assert_eq!(&single[..n], &['a', 'b']);
+
+        let mut nested: Vec<char> = "\x1b\x1b[31m[32mhi".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut nested);
+        assert_eq!(&nested[..n], &['h', 'i']);
+
+        let mut truncated: Vec<char> = "abc\x1b[12".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut truncated);
+        assert_eq!(&truncated[..n], &['a', 'b', 'c']);
     }
 
     #[test]
@@ -819,5 +932,116 @@ mod tests {
         )
         .await;
         assert_eq!(res, ManPageResult::Timeout);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_strip_ansi_csi_in_place_invariants() {
+        let orig: [char; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= orig.len());
+
+        let mut has_esc = false;
+        let mut i = 0;
+        while i < len {
+            if orig[i] == '\x1b' {
+                has_esc = true;
+            }
+            i += 1;
+        }
+
+        let mut buf = orig;
+        let new_len = strip_ansi_csi_in_place(&mut buf[..len]);
+
+        // 1. Compaction never grows the slice.
+        assert!(new_len <= len);
+
+        // 2. No adjacent ESC + '[' sequence survives.
+        let mut j = 1;
+        while j < new_len {
+            assert!(!(buf[j - 1] == '\x1b' && buf[j] == '['));
+            j += 1;
+        }
+
+        // 3. Preservation: ESC-free input is returned verbatim.
+        if !has_esc {
+            assert_eq!(new_len, len);
+            let mut k = 0;
+            while k < len {
+                assert_eq!(buf[k], orig[k]);
+                k += 1;
+            }
+        }
+
+        // 4. Idempotence: stripping a second time leaves length and contents unchanged.
+        let snapshot = buf;
+        let second_len = strip_ansi_csi_in_place(&mut buf[..new_len]);
+        assert_eq!(second_len, new_len);
+        let mut m = 0;
+        while m < new_len {
+            assert_eq!(buf[m], snapshot[m]);
+            m += 1;
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_clean_man_line_chars_invariants() {
+        let mut input: [char; 5] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= input.len());
+
+        const SENTINEL: char = '\u{E000}';
+        let mut out = [SENTINEL; 6];
+        let out_cap: usize = kani::any();
+        kani::assume(out_cap <= out.len());
+
+        let mut had_sentinel = false;
+        let mut i = 0;
+        while i < len {
+            if input[i] == SENTINEL {
+                had_sentinel = true;
+            }
+            i += 1;
+        }
+
+        let final_len = clean_man_line_chars(&mut input[..len], &mut out[..out_cap]);
+
+        // 1. Output length never exceeds buffer capacity.
+        assert!(final_len <= out_cap);
+
+        // 2. No surviving CSI sequence, control char, unnormalized dash/NBSP, or gap sentinel.
+        let mut j = 0;
+        while j < final_len {
+            let c = out[j];
+            if j > 0 {
+                assert!(!(out[j - 1] == '\x1b' && c == '['));
+            }
+            assert!(!matches!(
+                c,
+                '\x08'
+                    | '\r'
+                    | '\x0c'
+                    | '\t'
+                    | '\u{00a0}'
+                    | '\u{2212}'
+                    | '\u{2010}'
+                    | '\u{2011}'
+                    | '\u{2012}'
+                    | '\u{2013}'
+            ));
+            if !had_sentinel {
+                assert_ne!(c, SENTINEL);
+            }
+            j += 1;
+        }
+
+        // 3. Idempotence under post-overstrike CSI stripping.
+        assert_eq!(strip_ansi_csi_in_place(&mut out[..final_len]), final_len);
     }
 }
