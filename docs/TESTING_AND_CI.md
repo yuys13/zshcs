@@ -20,7 +20,7 @@ flowchart LR
     subgraph GitHubCI ["GitHub Actions (.github/workflows/)"]
         RUST_CI["ci.yml: Ubuntu (required) / macOS (optional) matrix + cargo-llvm-cov + Octocov (>=85%)"]
         KANI_DEEP["kani-deep.yml: Kani Tier 2 deep proofs (weekly schedule + manual dispatch)"]
-        KANI_FAST["kani-fast.yml: Kani Tier 1 fast proofs (ubuntu-latest, optional)"]
+        KANI_FAST["kani-fast.yml: Kani Tier 1 fast proofs (ubuntu-latest, required)"]
         NIX_CI["nix.yml: nix fmt, nix flake check, devShell & nix-build matrix (ubuntu-latest required)"]
         NIX_DIFF["nix-diff.yml: PR derivation diff comments"]
         LOCKFILE["verify-lockfile.yml: github/gh-actions-lock verify action"]
@@ -107,7 +107,7 @@ When `nix` is installed and the hook is not already running inside `nix develop`
 - **`kani-deep.yml` (Kani Deep)**:
   - `kani-deep`: Runs Tier 2 deeper Kani proofs (`--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 300s --harness kani_deep_`) on `ubuntu-latest` (`timeout-minutes: 60`) with `RUSTUP_HOME="$HOME/.kani/rustup"`, pinned `KANI_VERSION` (`0.69.0`), and caches shared with `kani-fast.yml`. Triggered weekly (`0 3 * * 0` UTC) and via `workflow_dispatch` (with optional `harness` and `kani_version` inputs; empty `harness` runs all harnesses).
 - **`kani-fast.yml` (Kani Fast)**:
-  - `kani-fast`: Runs Tier 1 Kani proofs (`--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 60s --harness kani_fast_`) on `ubuntu-latest` with `RUSTUP_HOME="$HOME/.kani/rustup"` and pinned `KANI_VERSION` (`0.69.0`). Triggered on `pull_request`, `push` to `main` (to seed shared caches), and `workflow_dispatch` (with optional `harness` and `kani_version` inputs). Uses an in-job `git diff` filter over `src/`, `Cargo.{toml,lock}`, `rust-toolchain.toml`, and `.github/workflows/kani-fast.yml` so docs-only PRs exit cleanly instead of hanging. Currently **optional** (advisory) until remaining Tier 1 PRs land and warm runs stay reliably under 3 minutes with zero flakiness and verified doc-only skips.
+  - `kani-fast`: Runs Tier 1 Kani proofs (`--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 60s --harness kani_fast_`) on `ubuntu-latest` with `RUSTUP_HOME="$HOME/.kani/rustup"` and pinned `KANI_VERSION` (`0.69.0`). Triggered on `pull_request`, `push` to `main` (to seed shared caches), and `workflow_dispatch` (with optional `harness` and `kani_version` inputs). Uses an in-job `git diff` filter over `src/`, `Cargo.{toml,lock}`, `rust-toolchain.toml`, and `.github/workflows/kani-fast.yml` so docs-only PRs exit cleanly instead of hanging. Required in the `default branches` ruleset.
 - **`nix.yml` (Nix CI)**:
   - `flake-check`: Runs `nix fmt -- --ci` and `nix flake check --no-build --all-systems --keep-going` (required).
   - `dev-shell`: Matrix (`fail-fast: false`) running `cargo clippy`, `cargo build --release`, and `cargo test` inside `nix develop` across `ubuntu-latest`, `macos-latest`, and `ubuntu-24.04-arm`. Only `dev-shell (ubuntu-latest)` is required in the `default branches` ruleset (`macos-latest` and `ubuntu-24.04-arm` are optional).
