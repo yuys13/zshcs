@@ -17,7 +17,7 @@ pub enum ManPageResult {
     Error(String),
 }
 
-/// Compacts `buf` in place by removing all ANSI CSI sequences (`\x1b[...<ascii_alpha>` or
+/// Compacts `buf` in place by removing all ANSI CSI sequences (`\x1b[...<0x40..=0x7E>` or
 /// truncated `\x1b[...`), including sequences reconstructed when stripping an inner CSI exposes
 /// a preceding `\x1b` next to `[`.
 ///
@@ -31,7 +31,7 @@ fn strip_ansi_csi_in_place(buf: &mut [char]) -> usize {
     while read < buf.len() {
         let c = buf[read];
         if in_csi {
-            if c.is_ascii_alphabetic() {
+            if matches!(c, '@'..='~') {
                 in_csi = false;
             }
         } else if c == '[' && write > 0 && buf[write - 1] == '\x1b' {
@@ -68,44 +68,82 @@ fn merge_overstrike_char(existing: char, incoming: char) -> char {
     }
 }
 
-/// Cleans a single line of raw manual page characters in three stages:
-/// 1. Strips ANSI CSI sequences so zero-width escapes do not distort columns, tabs, or CR/FF resets.
-/// 2. Resolves backspace/CR/FF overstrikes, tab stops, and Unicode dashes/NBSP into `out`.
-/// 3. Strips any ANSI CSI sequences reconstructed by overstrikes (e.g., `\x1ba\x08[31mhi`).
-///
-/// Callers should size `out` to at least `input.len() + 7 * tab_count` to avoid truncation.
-/// Returns the cleaned length `final_len <= out.len()`.
-fn clean_man_line_chars(input: &mut [char], out: &mut [char]) -> usize {
-    let pre_len = strip_ansi_csi_in_place(input);
+/// Returns the next 8-column tab stop strictly after `col` without overflowing `usize`.
+fn next_tab_stop(col: usize) -> usize {
+    col.saturating_add(8 - (col % 8))
+}
 
+/// Computes the exact buffer length required to resolve overstrikes and tab stops for
+/// already-CSI-stripped `stripped`, accounting for `\x08`, `\r`, and `\x0c` column resets.
+fn resolved_overstrike_len(stripped: &[char]) -> usize {
+    let mut col: usize = 0;
+    let mut max_len: usize = 0;
+    let mut i = 0;
+
+    while i < stripped.len() {
+        match stripped[i] {
+            '\x08' => col = col.saturating_sub(1),
+            '\t' => {
+                col = next_tab_stop(col);
+                if col > max_len {
+                    max_len = col;
+                }
+            }
+            '\r' | '\x0c' => col = 0,
+            _ => {
+                col = col.saturating_add(1);
+                if col > max_len {
+                    max_len = col;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    max_len
+}
+
+/// Resolves `col -b` backspace/CR/FF overstrikes, tab stops, and Unicode dashes/NBSP for an
+/// already-CSI-stripped line into `out`, then strips any ANSI CSI sequences reconstructed by
+/// overstrikes (e.g., `\x1ba\x08[31mhi`).
+///
+/// Tracks logical column positions even past `out.len()`, so characters beyond `out.len()` are
+/// truncated without allowing a trailing `\x08` past the truncation point to mutate kept cells.
+/// Callers should size `out` to `resolved_overstrike_len(stripped)` to avoid truncation.
+/// Returns the cleaned length `final_len <= out.len()`.
+fn resolve_overstrikes_and_strip_ansi(stripped: &[char], out: &mut [char]) -> usize {
     let mut out_len: usize = 0;
     let mut col: usize = 0;
     let mut i = 0;
 
-    while i < pre_len {
-        let c = input[i];
+    while i < stripped.len() {
+        let c = stripped[i];
         if c == '\x08' {
             col = col.saturating_sub(1);
         } else if c == '\t' {
-            let tab_stop = (col / 8 + 1) * 8;
-            while col < tab_stop && col < out.len() {
+            let tab_stop = next_tab_stop(col);
+            let fill_end = tab_stop.min(out.len());
+            while col < fill_end {
                 out[col] = ' ';
                 col += 1;
-                if col > out_len {
-                    out_len = col;
-                }
             }
+            if fill_end > out_len {
+                out_len = fill_end;
+            }
+            col = tab_stop;
         } else if c == '\r' || c == '\x0c' {
             col = 0;
-        } else if col < out.len() {
-            let norm_c = normalize_man_char(c);
-            if col < out_len {
-                out[col] = merge_overstrike_char(out[col], norm_c);
-            } else {
-                out[col] = norm_c;
-                out_len = col + 1;
+        } else {
+            if col < out.len() {
+                let norm_c = normalize_man_char(c);
+                if col < out_len {
+                    out[col] = merge_overstrike_char(out[col], norm_c);
+                } else {
+                    out[col] = norm_c;
+                    out_len = col + 1;
+                }
             }
-            col += 1;
+            col = col.saturating_add(1);
         }
         i += 1;
     }
@@ -119,11 +157,12 @@ pub fn clean_man_text(raw: &str) -> String {
 
     for line in raw.lines() {
         let mut chars: Vec<char> = line.chars().collect();
-        let tab_count = chars.iter().filter(|&&c| c == '\t').count();
-        let max_out_len = chars.len().saturating_add(tab_count.saturating_mul(7));
-        let mut line_buf = vec!['\0'; max_out_len];
+        let pre_len = strip_ansi_csi_in_place(&mut chars);
+        let stripped = &chars[..pre_len];
+        let exact_len = resolved_overstrike_len(stripped);
+        let mut line_buf = vec!['\0'; exact_len];
 
-        let final_len = clean_man_line_chars(&mut chars, &mut line_buf);
+        let final_len = resolve_overstrikes_and_strip_ansi(stripped, &mut line_buf);
         line_buf.truncate(final_len);
 
         let line_string: String = line_buf.into_iter().collect();
@@ -460,6 +499,14 @@ mod tests {
         let raw_tabs = "a\tb";
         assert_eq!(clean_man_text(raw_tabs), "a       b");
 
+        // Second tab stop (col >= 8), multiple stops, and consecutive tabs
+        assert_eq!(clean_man_text("abcdefgh\tx"), "abcdefgh        x");
+        assert_eq!(clean_man_text("a\tb\tc"), "a       b       c");
+        assert_eq!(clean_man_text("\t\tx"), "                x");
+
+        // Reset-heavy tab sequence keeps output minimal
+        assert_eq!(clean_man_text(&format!("{}x", "\t\r".repeat(100))), "x");
+
         // Carriage return reset column
         let raw_cr = "hello\rworld";
         assert_eq!(clean_man_text(raw_cr), "world");
@@ -503,6 +550,9 @@ mod tests {
         assert_eq!(clean_man_text("abc\x1ba\x08[1"), "abc");
         // Trailing spaces trimmed after post-overstrike CSI strip
         assert_eq!(clean_man_text("hello  \x1ba\x08[0m"), "hello");
+        // ECMA-48 non-alphabetic CSI final bytes (direct and backspace-reconstructed)
+        assert_eq!(clean_man_text("\x1b[200~hello\x1b[201~"), "hello");
+        assert_eq!(clean_man_text("\x1ba\x08[2@hi"), "hi");
     }
 
     #[test]
@@ -524,18 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clean_man_line_chars_truncates_safely_when_output_buffer_is_small() {
-        let mut tab_input: Vec<char> = "a\tb".chars().collect();
-        let mut small = ['\0'; 4];
-        assert_eq!(clean_man_line_chars(&mut tab_input, &mut small), 4);
-        assert_eq!(small, ['a', ' ', ' ', ' ']);
-
-        let mut plain_input: Vec<char> = "abcdef".chars().collect();
-        let mut small3 = ['\0'; 3];
-        assert_eq!(clean_man_line_chars(&mut plain_input, &mut small3), 3);
-        assert_eq!(small3, ['a', 'b', 'c']);
-
-        // Direct strip_ansi_csi_in_place checks
+    fn test_strip_ansi_csi_in_place() {
         let mut empty: [char; 0] = [];
         assert_eq!(strip_ansi_csi_in_place(&mut empty), 0);
 
@@ -554,6 +593,98 @@ mod tests {
         let mut truncated: Vec<char> = "abc\x1b[12".chars().collect();
         let n = strip_ansi_csi_in_place(&mut truncated);
         assert_eq!(&truncated[..n], &['a', 'b', 'c']);
+
+        // ECMA-48 non-alphabetic CSI final bytes ('@', '`', '~', '[')
+        let mut at_final: Vec<char> = "\x1b[2@hi".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut at_final);
+        assert_eq!(&at_final[..n], &['h', 'i']);
+
+        let mut backtick_final: Vec<char> = "\x1b[5`hi".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut backtick_final);
+        assert_eq!(&backtick_final[..n], &['h', 'i']);
+
+        let mut tilde_final: Vec<char> = "\x1b[200~hello\x1b[201~".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut tilde_final);
+        assert_eq!(&tilde_final[..n], &['h', 'e', 'l', 'l', 'o']);
+
+        let mut bracket_final: Vec<char> = "\x1b[1[hi".chars().collect();
+        let n = strip_ansi_csi_in_place(&mut bracket_final);
+        assert_eq!(&bracket_final[..n], &['h', 'i']);
+    }
+
+    #[test]
+    fn test_resolve_overstrikes_and_strip_ansi_truncation_and_capacity() {
+        let tab_input: Vec<char> = "a\tb".chars().collect();
+        let mut small = ['\0'; 4];
+        assert_eq!(
+            resolve_overstrikes_and_strip_ansi(&tab_input, &mut small),
+            4
+        );
+        assert_eq!(small, ['a', ' ', ' ', ' ']);
+
+        let plain_input: Vec<char> = "abcdef".chars().collect();
+        let mut small3 = ['\0'; 3];
+        assert_eq!(
+            resolve_overstrikes_and_strip_ansi(&plain_input, &mut small3),
+            3
+        );
+        assert_eq!(small3, ['a', 'b', 'c']);
+
+        // Logical column tracking past truncation: trailing '\x08' past out.len() must not mutate kept cells
+        let bs_after_trunc: Vec<char> = "abcdef\x08!".chars().collect();
+        let mut kept3 = ['\0'; 3];
+        assert_eq!(
+            resolve_overstrikes_and_strip_ansi(&bs_after_trunc, &mut kept3),
+            3
+        );
+        assert_eq!(kept3, ['a', 'b', 'c']);
+
+        // Enough backspaces return legitimately into the kept prefix
+        let bs_into_prefix: Vec<char> = "abcdef\x08\x08\x08\x08!".chars().collect();
+        let mut prefix3 = ['\0'; 3];
+        assert_eq!(
+            resolve_overstrikes_and_strip_ansi(&bs_into_prefix, &mut prefix3),
+            3
+        );
+        assert_eq!(prefix3, ['a', 'b', '!']);
+
+        // Tab advances logical col to 8; single '\x08' lands at 7 (still past out.len() == 4)
+        let tab_then_bs: Vec<char> = "a\t\x08!".chars().collect();
+        let mut tab4 = ['\0'; 4];
+        assert_eq!(
+            resolve_overstrikes_and_strip_ansi(&tab_then_bs, &mut tab4),
+            4
+        );
+        assert_eq!(tab4, ['a', ' ', ' ', ' ']);
+
+        // Second tab while logical col is already past out.len()
+        let double_tab: Vec<char> = "\t\t".chars().collect();
+        let mut tab_only4 = ['\0'; 4];
+        assert_eq!(
+            resolve_overstrikes_and_strip_ansi(&double_tab, &mut tab_only4),
+            4
+        );
+        assert_eq!(tab_only4, [' ', ' ', ' ', ' ']);
+
+        // Exact buffer sizing accounts for CR resets and ignores tabs inside stripped CSI sequences
+        let reset_heavy: Vec<char> = "\t\r".repeat(100).chars().collect();
+        assert_eq!(resolved_overstrike_len(&reset_heavy), 8);
+
+        let mut csi_with_tab: Vec<char> = "\x1b[\tmhello".chars().collect();
+        let stripped_len = strip_ansi_csi_in_place(&mut csi_with_tab);
+        assert_eq!(resolved_overstrike_len(&csi_with_tab[..stripped_len]), 5);
+
+        // Untruncated multi-tab expansion using exact buffer capacity
+        let multi_tab: Vec<char> = "a\tb\tc".chars().collect();
+        let exact_len = resolved_overstrike_len(&multi_tab);
+        assert_eq!(exact_len, 17);
+        let mut out = vec!['\0'; exact_len];
+        let final_len = resolve_overstrikes_and_strip_ansi(&multi_tab, &mut out);
+        assert_eq!(final_len, 17);
+        assert_eq!(
+            out[..final_len].iter().collect::<String>(),
+            "a       b       c"
+        );
     }
 
     #[test]
@@ -991,7 +1122,7 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(8)]
-    fn kani_fast_clean_man_line_chars_invariants() {
+    fn kani_fast_resolve_overstrikes_and_strip_ansi_invariants() {
         let mut input: [char; 5] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= input.len());
@@ -1010,10 +1141,14 @@ mod kani_proofs {
             i += 1;
         }
 
-        let final_len = clean_man_line_chars(&mut input[..len], &mut out[..out_cap]);
+        let pre_len = strip_ansi_csi_in_place(&mut input[..len]);
+        let stripped = &input[..pre_len];
+        let exact_len = resolved_overstrike_len(stripped);
+        let final_len = resolve_overstrikes_and_strip_ansi(stripped, &mut out[..out_cap]);
 
-        // 1. Output length never exceeds buffer capacity.
+        // 1. Output length never exceeds buffer capacity or the computed exact upper bound.
         assert!(final_len <= out_cap);
+        assert!(final_len <= exact_len);
 
         // 2. No surviving CSI sequence, control char, unnormalized dash/NBSP, or gap sentinel.
         let mut j = 0;
