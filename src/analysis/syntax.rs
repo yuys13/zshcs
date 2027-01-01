@@ -255,6 +255,158 @@ pub fn split_words_with_offsets(input: &str) -> Vec<(usize, &str)> {
     words
 }
 
+/// Returns `true` if `prefix` (already ASCII-trimmed) ends with empty parentheses `()`
+/// (allowing ASCII whitespace inside) that are not preceded by `$`, `=`, or `\`
+/// (excluding `$()`, `a=()`, and `\()`).
+fn ends_with_empty_parens(prefix: &[u8]) -> bool {
+    let Some((&b')', mut rest)) = prefix.split_last() else {
+        return false;
+    };
+    while let Some((&b, init)) = rest.split_last() {
+        if b.is_ascii_whitespace() {
+            rest = init;
+        } else {
+            break;
+        }
+    }
+    let Some((&b'(', before_open)) = rest.split_last() else {
+        return false;
+    };
+    !matches!(before_open.last(), Some(b'$' | b'=' | b'\\'))
+}
+
+/// Returns `true` if `slice` contains byte `needle`.
+fn bytes_contains(slice: &[u8], needle: u8) -> bool {
+    let mut j = 0;
+    while j < slice.len() {
+        if slice[j] == needle {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Peels any chain of leading command-position reserved words (`if`, `then`, `elif`, `else`,
+/// `while`, `until`, `do`, `always`, `time`, `coproc`, `!`) from `prefix` (with trailing
+/// ASCII whitespace already trimmed), returning the trimmed remainder and whether `while` or
+/// `until` appeared in the chain.
+fn peel_leading_block_keywords(prefix: &[u8]) -> (&[u8], bool) {
+    let mut saw_while_or_until = false;
+    let mut word_start = 0;
+    let mut in_word = false;
+    let mut j = 0;
+
+    while j <= prefix.len() {
+        let is_delim = j == prefix.len() || prefix[j].is_ascii_whitespace();
+        if is_delim {
+            if in_word {
+                let word = &prefix[word_start..j];
+                match word {
+                    [b'w', b'h', b'i', b'l', b'e'] | [b'u', b'n', b't', b'i', b'l'] => {
+                        saw_while_or_until = true;
+                    }
+                    [b'!']
+                    | [b'i', b'f']
+                    | [b'd', b'o']
+                    | [b't', b'h', b'e', b'n']
+                    | [b'e', b'l', b'i', b'f']
+                    | [b'e', b'l', b's', b'e']
+                    | [b't', b'i', b'm', b'e']
+                    | [b'a', b'l', b'w', b'a', b'y', b's']
+                    | [b'c', b'o', b'p', b'r', b'o', b'c'] => {}
+                    _ => return (&prefix[word_start..], saw_while_or_until),
+                }
+                in_word = false;
+            }
+        } else if !in_word {
+            word_start = j;
+            in_word = true;
+        }
+        j += 1;
+    }
+
+    (&[], saw_while_or_until)
+}
+
+/// Returns `true` if `bytes[i]` is a command-block brace delimiter (`{` or `}`) rather than
+/// a mid-word brace (such as `\${var}`, `a{b,c}d`, or argument brace expansion `echo {a,b}`).
+///
+/// `stmt_start` is the start byte of the current statement, and `prev_escaped` reports whether
+/// the byte immediately preceding `i` was consumed as part of an escape sequence (`\X`).
+fn is_command_block_brace(bytes: &[u8], stmt_start: usize, i: usize, prev_escaped: bool) -> bool {
+    let Some(&b) = bytes.get(i) else {
+        return false;
+    };
+    let next = bytes.get(i + 1).copied();
+
+    if b == b'}' {
+        let left_ok = i <= stmt_start || (!prev_escaped && bytes[i - 1].is_ascii_whitespace());
+        let right_ok = next.is_none_or(|nb| {
+            nb.is_ascii_whitespace() || matches!(nb, b';' | b'&' | b'|' | b')' | b'}' | b'<' | b'>')
+        });
+        return left_ok && right_ok;
+    }
+
+    if b != b'{' {
+        return false;
+    }
+
+    let left_ok = i <= stmt_start
+        || (!prev_escaped && (bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')'));
+    if !left_ok {
+        return false;
+    }
+
+    let right_standalone = next.is_none_or(|nb| {
+        nb.is_ascii_whitespace() || matches!(nb, b';' | b'&' | b'|' | b'{' | b'(')
+    });
+    if right_standalone {
+        return true;
+    }
+
+    // Glued-right `{word...` is a command block only when `{` is in command or function-body
+    // position (e.g. `{foo=1;}`, `func(){local x=1;}`, `if ! {foo=1;}`, `repeat 2 {foo=1;}`),
+    // not an argument such as `echo {a,b}` or `find . -exec echo {} \;`.
+    let start = stmt_start.min(i);
+    let mut end = i;
+    while end > start && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let prefix = &bytes[start..end];
+
+    let (rest, saw_while_or_until) = peel_leading_block_keywords(prefix);
+    if rest.is_empty() {
+        return true;
+    }
+    if saw_while_or_until
+        && matches!(
+            rest,
+            [b'(', b'(', .., b')', b')'] | [b'[', b'[', .., b']', b']']
+        )
+    {
+        return true;
+    }
+    ends_with_empty_parens(rest)
+        || matches!(
+            rest,
+            [b'f', b'u', b'n', b'c', b't', b'i', b'o', b'n', ws, ..]
+                if ws.is_ascii_whitespace() && next == Some(b'}')
+        )
+        || matches!(
+            rest,
+            [b'r', b'e', b'p', b'e', b'a', b't', ws, ..] if ws.is_ascii_whitespace()
+        )
+        || matches!(
+            rest,
+            [b'f', b'o', b'r', ws, .., b')']
+                | [b's', b'e', b'l', b'e', b'c', b't', ws, .., b')']
+                | [b'c', b'a', b's', b'e', ws, .., b')']
+                if ws.is_ascii_whitespace()
+        )
+        || (rest.last() == Some(&b')') && !bytes_contains(rest, b'('))
+}
+
 /// Splits a line into distinct statements separated by `;`, `&&`, `||`, `&`, `|`
 /// as well as standalone command block braces `{` and `}`, while respecting single quotes,
 /// double quotes, backticks, parentheses, and parameter expansions (`${...}`).
@@ -268,14 +420,18 @@ pub fn split_line_statements(line: &str) -> Vec<StatementSpan<'_>> {
     let mut in_quote: Option<u8> = None;
     let mut paren_depth = 0;
     let mut param_brace_depth = 0;
+    let mut prev_escaped = false;
 
     while i < len {
         let b = bytes[i];
 
         if b == b'\\' && in_quote != Some(b'\'') && i + 1 < len {
+            prev_escaped = true;
             i += 2;
             continue;
         }
+        let was_escaped = prev_escaped;
+        prev_escaped = false;
 
         if let Some(q) = in_quote {
             if b == q {
@@ -329,7 +485,9 @@ pub fn split_line_statements(line: &str) -> Vec<StatementSpan<'_>> {
                     i += 1;
                 }
                 stmt_start = i + 1;
-            } else if b == b'{' || b == b'}' {
+            } else if (b == b'{' || b == b'}')
+                && is_command_block_brace(bytes, stmt_start, i, was_escaped)
+            {
                 let candidate = &line[stmt_start..i];
                 if !candidate.trim().is_empty() {
                     statements.push(StatementSpan {
@@ -827,9 +985,15 @@ mod tests {
                 .map(|s| s.text)
                 .collect()
         };
-        assert_eq!(texts(r"echo \${ # ; foo=1"), vec![r"echo \$"]);
-        assert_eq!(texts(r"echo \${; foo=1"), vec![r"echo \$", " foo=1"]);
-        assert_eq!(texts(r"echo \\\${ # ; foo=1"), vec![r"echo \\\$"]);
+        assert_eq!(texts(r"echo \${ # ; foo=1"), vec![r"echo \${ "]);
+        assert_eq!(texts(r"echo \${; foo=1"), vec![r"echo \${", " foo=1"]);
+        assert_eq!(texts(r"echo \\\${ # ; foo=1"), vec![r"echo \\\${ "]);
+        assert_eq!(
+            texts(r"echo \${var}; foo=1"),
+            vec![r"echo \${var}", " foo=1"]
+        );
+        assert_eq!(texts(r"local x=\${a=b}"), vec![r"local x=\${a=b}"]);
+        assert_eq!(texts(r"echo \${}"), vec![r"echo \${}"]);
         assert_eq!(
             texts(r"echo \\${#var}; foo=1"),
             vec![r"echo \\${#var}", " foo=1"]
@@ -838,6 +1002,161 @@ mod tests {
             texts(r"echo \\${var:-a;b}; foo=1"),
             vec![r"echo \\${var:-a;b}", " foo=1"]
         );
+    }
+
+    #[test]
+    fn test_split_line_statements_command_block_vs_mid_word_braces() {
+        let texts = |line| -> Vec<&str> {
+            split_line_statements(line)
+                .into_iter()
+                .map(|s| s.text)
+                .collect()
+        };
+
+        // Mid-word / brace-expansion / non-block braces must NOT split
+        assert_eq!(texts("echo a{b,c}d; foo=1"), vec!["echo a{b,c}d", " foo=1"]);
+        assert_eq!(texts("echo {a,b}"), vec!["echo {a,b}"]);
+        assert_eq!(
+            texts("echo {x=1,y=2}; bar=3"),
+            vec!["echo {x=1,y=2}", " bar=3"]
+        );
+        assert_eq!(texts("local x={a=1,b=2}"), vec!["local x={a=1,b=2}"]);
+        assert_eq!(
+            texts(r"find . -exec echo {} \;"),
+            vec![r"find . -exec echo {} \;"]
+        );
+        assert_eq!(texts("echo {}"), vec!["echo {}"]);
+        assert_eq!(texts("echo $(cmd){a,b}"), vec!["echo $(cmd){a,b}"]);
+        assert_eq!(texts("echo $(){a,b}"), vec!["echo $(){a,b}"]);
+        assert_eq!(texts("echo }foo"), vec!["echo }foo"]);
+        // `}` is not split as a command-block close (stays attached to `echo }`;
+        // `#bar` is stripped by the pre-existing comment-start rule).
+        assert_eq!(texts("echo }#bar"), vec!["echo }"]);
+        assert_eq!(texts(r"echo \ { foo=1; }"), vec![r"echo \ { foo=1"]);
+        assert_eq!(texts(r"echo \ }"), vec![r"echo \ }"]);
+        assert_eq!(texts("echo time {a,b}"), vec!["echo time {a,b}"]);
+        assert_eq!(texts("echo ! {a,b}"), vec!["echo ! {a,b}"]);
+        assert_eq!(
+            texts("while grep -q x {a,b}; do :; done"),
+            vec!["while grep -q x {a,b}", " do :", " done"]
+        );
+        assert_eq!(
+            texts("for x in {a,b}; do :; done"),
+            vec!["for x in {a,b}", " do :", " done"]
+        );
+        assert_eq!(texts("a=(){a,b}"), vec!["a=(){a,b}"]);
+        assert_eq!(texts(r"echo \(){a,b}"), vec![r"echo \(){a,b}"]);
+
+        // Valid Zsh command-block braces must STILL split
+        assert_eq!(
+            texts("func_a() { local x=1; }"),
+            vec!["func_a() ", " local x=1"]
+        );
+        assert_eq!(
+            texts("func_a() { : }; func_b() { : }"),
+            vec!["func_a() ", " : ", " func_b() ", " : "]
+        );
+        assert_eq!(texts("foo(){local x=1;}"), vec!["foo()", "local x=1"]);
+        assert_eq!(texts("foo() {local x=1;}"), vec!["foo() ", "local x=1"]);
+        assert_eq!(texts("foo () {local x=1;}"), vec!["foo () ", "local x=1"]);
+        assert_eq!(texts("foo() {}"), vec!["foo() "]);
+        assert_eq!(
+            texts("function bar { local y=2; }"),
+            vec!["function bar ", " local y=2"]
+        );
+        assert_eq!(texts("function foo {}"), vec!["function foo "]);
+        assert_eq!(texts("function -T foo {}"), vec!["function -T foo "]);
+        assert_eq!(texts("{ foo=1; } && bar=2"), vec![" foo=1", " bar=2"]);
+        assert_eq!(texts("{foo=1;}"), vec!["foo=1"]);
+        assert_eq!(
+            texts("if true; then {foo=1;}; fi"),
+            vec!["if true", " then ", "foo=1", " fi"]
+        );
+        assert_eq!(
+            texts("if ! {foo=1;}; then :; fi"),
+            vec!["if ! ", "foo=1", " then :", " fi"]
+        );
+        assert_eq!(
+            texts("if true; then time {foo=1;}; fi"),
+            vec!["if true", " then time ", "foo=1", " fi"]
+        );
+        assert_eq!(
+            texts("while false; do {foo=1;}; done"),
+            vec!["while false", " do ", "foo=1", " done"]
+        );
+        assert_eq!(
+            texts("while (( 1 )) {foo=1;}"),
+            vec!["while (( 1 )) ", "foo=1"]
+        );
+        assert_eq!(
+            texts("while [[ -n a ]] {foo=1;}"),
+            vec!["while [[ -n a ]] ", "foo=1"]
+        );
+        assert_eq!(
+            texts("until (( 1 )) {foo=1;}"),
+            vec!["until (( 1 )) ", "foo=1"]
+        );
+        assert_eq!(texts("for x (a b) {foo=1;}"), vec!["for x (a b) ", "foo=1"]);
+        assert_eq!(
+            texts("for ((i=0;i<1;i++)) {foo=1;}"),
+            vec!["for ((i=0;i<1;i++)) ", "foo=1"]
+        );
+        assert_eq!(
+            texts("select x (a b) {foo=1;}"),
+            vec!["select x (a b) ", "foo=1"]
+        );
+        assert_eq!(texts("repeat 2 {foo=1;}"), vec!["repeat 2 ", "foo=1"]);
+        assert_eq!(
+            texts("case x in a) {foo=1;};; esac"),
+            vec!["case x in a) ", "foo=1", " esac"]
+        );
+        assert_eq!(
+            texts("case x in (a) {foo=1;};; esac"),
+            vec!["case x in (a) ", "foo=1", " esac"]
+        );
+        assert_eq!(texts("a) {foo=1;};;"), vec!["a) ", "foo=1"]);
+        assert_eq!(texts("a() {{ :; }}"), vec!["a() ", " :"]);
+        assert_eq!(texts("{ echo a; }>out"), vec![" echo a", ">out"]);
+        assert_eq!(texts("}"), Vec::<&str>::new());
+        assert_eq!(texts("{}"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn test_is_command_block_brace_edge_cases() {
+        // Out-of-bounds index and non-brace byte
+        assert!(!is_command_block_brace(b"{", 0, 1, false));
+        assert!(!is_command_block_brace(b"a", 0, 0, false));
+        // stmt_start > i safely handled
+        assert!(is_command_block_brace(b" { ", 5, 1, false));
+        assert!(is_command_block_brace(b" } ", 5, 1, false));
+        // Escaped predecessor after stmt_start blocks split
+        assert!(!is_command_block_brace(b"a { ", 0, 2, true));
+        assert!(!is_command_block_brace(b"a } ", 0, 2, true));
+        // Closing brace with non-delimiter right neighbor does not split
+        assert!(!is_command_block_brace(b" }a", 0, 1, false));
+        // Empty-paren checks (including whitespace inside, non-empty parens, `$()`, `a=()`, `\()`)
+        assert!(ends_with_empty_parens(b"f()"));
+        assert!(ends_with_empty_parens(b"f( \t )"));
+        assert!(!ends_with_empty_parens(b"f(x)"));
+        assert!(!ends_with_empty_parens(b"foo"));
+        assert!(!ends_with_empty_parens(b"$()"));
+        assert!(!ends_with_empty_parens(b"a=()"));
+        assert!(!ends_with_empty_parens(br"\()"));
+        // Glued `{word` after compound keywords / `!` splits, whereas after a regular command or `(x)` does not
+        for kw in [
+            "if", "then", "elif", "else", "while", "until", "do", "always", "time", "coproc", "!",
+        ] {
+            let line = format!("{kw} {{foo}}");
+            let brace_idx = kw.len() + 1;
+            assert!(
+                is_command_block_brace(line.as_bytes(), 0, brace_idx, false),
+                "expected keyword `{kw}` to allow glued command block brace"
+            );
+        }
+        assert!(is_command_block_brace(b"foo) {a}", 0, 5, false));
+        assert!(!is_command_block_brace(b"echo (x) {a}", 0, 9, false));
+        assert!(!is_command_block_brace(b"echo {a}", 0, 5, false));
+        assert!(!is_command_block_brace(b"echo }#bar", 0, 5, false));
     }
 
     #[test]
@@ -1201,5 +1520,108 @@ mod kani_proofs {
                 }
             }
         });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_fast_is_command_block_brace_safety_and_invariants() {
+        let buf: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let bytes = &buf[..len];
+
+        let stmt_start: usize = kani::any();
+        let i: usize = kani::any();
+        let prev_escaped: bool = kani::any();
+
+        let is_block = is_command_block_brace(bytes, stmt_start, i, prev_escaped);
+
+        // 1. Out-of-bounds or non-brace positions never split.
+        if i >= len || (bytes[i] != b'{' && bytes[i] != b'}') {
+            assert!(!is_block);
+            return;
+        }
+
+        // 2. An escaped predecessor after `stmt_start` prevents command-block splitting
+        //    (e.g. `\${...}`, `\ {`, `\ }`).
+        if i > stmt_start && prev_escaped {
+            assert!(!is_block);
+        }
+
+        // 3. Mid-word braces glued to non-delimiter characters never split.
+        if bytes[i] == b'{'
+            && i > stmt_start
+            && !bytes[i - 1].is_ascii_whitespace()
+            && bytes[i - 1] != b')'
+        {
+            assert!(!is_block);
+        }
+        if bytes[i] == b'}' && i > stmt_start && !bytes[i - 1].is_ascii_whitespace() {
+            assert!(!is_block);
+        }
+        if bytes[i] == b'}' && i + 1 < len && bytes[i + 1].is_ascii_alphanumeric() {
+            assert!(!is_block);
+        }
+
+        // 4. Argument brace expansions / `{}` after a normal command (`echo {a...` / `echo {}`)
+        //    never split.
+        if stmt_start == 0
+            && i == 5
+            && len >= 7
+            && bytes[0] == b'e'
+            && bytes[1] == b'c'
+            && bytes[2] == b'h'
+            && bytes[3] == b'o'
+            && bytes[4] == b' '
+            && bytes[5] == b'{'
+            && (bytes[6].is_ascii_alphanumeric() || bytes[6] == b'}')
+        {
+            assert!(!is_block);
+        }
+
+        // 5. Command-position `{`, chained reserved words (`if ! {`), standalone statement-start
+        //    `}`, and `f(){...}` split, while `$(){a...` does not.
+        if bytes[i] == b'{' && i == stmt_start {
+            assert!(is_block);
+        }
+        if bytes[i] == b'}' && i == stmt_start && (i + 1 == len || bytes[i + 1] == b';') {
+            assert!(is_block);
+        }
+        if stmt_start == 0
+            && i == 5
+            && len >= 7
+            && bytes[0] == b'i'
+            && bytes[1] == b'f'
+            && bytes[2] == b' '
+            && bytes[3] == b'!'
+            && bytes[4] == b' '
+            && bytes[5] == b'{'
+            && !prev_escaped
+        {
+            assert!(is_block);
+        }
+        if stmt_start == 0
+            && i == 3
+            && len >= 4
+            && bytes[0] == b'f'
+            && bytes[1] == b'('
+            && bytes[2] == b')'
+            && bytes[3] == b'{'
+            && !prev_escaped
+        {
+            assert!(is_block);
+        }
+        if stmt_start == 0
+            && i == 3
+            && len >= 5
+            && bytes[0] == b'$'
+            && bytes[1] == b'('
+            && bytes[2] == b')'
+            && bytes[3] == b'{'
+            && bytes[4] == b'a'
+            && !prev_escaped
+        {
+            assert!(!is_block);
+        }
     }
 }
