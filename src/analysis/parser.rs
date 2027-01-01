@@ -1137,6 +1137,57 @@ fn_a() {
         assert!(index.variables[3].is_function_local);
         assert_eq!(index.variables[3].enclosing_fn, Some(0));
     }
+
+    #[test]
+    fn test_parse_document_ignores_quoted_braces_after_function_header() {
+        let index = parse_document(
+            "foo() ; echo '{not_a_body}'\n{\n  echo hi\n}\nfoo2() ; echo a; bar2() {\n  echo b\n}\nbaz() ; 2>'#' {\n  echo hi\n}\nqux() ; 2>\"$(echo \"{\")\" {\n  echo hi\n}\n",
+        );
+        let foo = index
+            .functions
+            .iter()
+            .find(|f| f.name == "foo")
+            .expect("expected foo");
+        assert_eq!(foo.full_range.start.line, 0);
+        assert_eq!(foo.full_range.end.line, 0);
+        assert_eq!(foo.full_range.end.character, 6);
+
+        let foo2 = index
+            .functions
+            .iter()
+            .find(|f| f.name == "foo2")
+            .expect("expected foo2");
+        assert_eq!(foo2.full_range.start.line, 4);
+        assert_eq!(foo2.full_range.end.line, 4);
+        assert_eq!(foo2.full_range.end.character, 7);
+
+        let bar2 = index
+            .functions
+            .iter()
+            .find(|f| f.name == "bar2")
+            .expect("expected bar2");
+        assert_eq!(bar2.full_range.start.line, 4);
+        assert_eq!(bar2.full_range.end.line, 6);
+        assert_eq!(bar2.full_range.end.character, 1);
+
+        let baz = index
+            .functions
+            .iter()
+            .find(|f| f.name == "baz")
+            .expect("expected baz");
+        assert_eq!(baz.full_range.start.line, 7);
+        assert_eq!(baz.full_range.end.line, 9);
+        assert_eq!(baz.full_range.end.character, 1);
+
+        let qux = index
+            .functions
+            .iter()
+            .find(|f| f.name == "qux")
+            .expect("expected qux");
+        assert_eq!(qux.full_range.start.line, 10);
+        assert_eq!(qux.full_range.end.line, 12);
+        assert_eq!(qux.full_range.end.character, 1);
+    }
 }
 
 #[cfg(kani)]

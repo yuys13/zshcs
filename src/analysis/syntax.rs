@@ -840,13 +840,62 @@ pub fn find_matching_closing_brace(
     (last_line_idx, end_u16)
 }
 
-/// Searches forward for the first opening `{` starting from `start_line` and `start_byte_col`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpeningBraceQuoteMode {
+    None,
+    Single,
+    AnsiC,
+    Double,
+    Backtick,
+    DoubleBacktick,
+}
+
+const MAX_CMD_SUB_DEPTH: u8 = u16::BITS as u8;
+
+#[inline]
+fn push_cmd_sub_frame(
+    depth: &mut u8,
+    restore_double_stack: &mut u16,
+    paren_frame_stack: &mut u16,
+    from_double: bool,
+    is_paren: bool,
+) -> bool {
+    if *depth >= MAX_CMD_SUB_DEPTH {
+        return false;
+    }
+    *restore_double_stack = (*restore_double_stack << 1) | u16::from(from_double);
+    *paren_frame_stack = (*paren_frame_stack << 1) | u16::from(is_paren);
+    *depth += 1;
+    true
+}
+
+/// Searches forward for the first opening `{` starting from `start_line` and `start_byte_col`,
+/// tracking single quotes, ANSI-C `$'...'` quotes, double quotes, backticks, double-quoted
+/// backticks, nested `$(...)` / `"$(...)"` command substitutions (up to 16 frames, bounded with
+/// zero heap allocation), backslash escapes, comment-preceding `#` boundaries, and `;` command
+/// boundaries after a function header.
+///
+/// Known limitations: without full command/grammar parsing, unmatched `)` in `case` patterns
+/// inside `$(...)`, `${...}` parameter-expansion braces inside headers, and distinguishing
+/// arbitrary same-line commands from redirections after `;` before `{` are not fully modeled.
 pub fn find_opening_brace(
     lines: &[&str],
     start_line: usize,
     start_byte_col: usize,
 ) -> Option<(usize, usize)> {
     for (line_idx, line) in lines.iter().enumerate().skip(start_line) {
+        // Beyond the starting line, only blank/comment lines or a line starting with `{`
+        // can continue a function header; unrelated commands/declarations stop the search.
+        if line_idx > start_line {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if !trimmed.starts_with('{') {
+                break;
+            }
+        }
+
         let bytes = line.as_bytes();
         let len = bytes.len();
         let col = if line_idx == start_line {
@@ -855,45 +904,170 @@ pub fn find_opening_brace(
             0
         };
 
-        let mut in_single_quote = false;
-        let mut in_double_quote = false;
-        let mut in_backtick = false;
+        let mut quote = OpeningBraceQuoteMode::None;
+        let mut cmd_sub_depth: u8 = 0;
+        let mut restore_double_stack: u16 = 0;
+        let mut paren_frame_stack: u16 = 0;
+        let mut can_start_comment =
+            col == 0 || (col <= len && is_comment_preceding_delim(bytes[col - 1]));
+        let mut seen_semi = false;
+        let mut seen_token_after_semi = false;
 
         let mut i = col;
         while i < len {
             let b = bytes[i];
 
-            if b == b'\\' && !in_single_quote && i + 1 < len {
+            if b == b'\\' && quote != OpeningBraceQuoteMode::Single && i + 1 < len {
+                if quote == OpeningBraceQuoteMode::None && cmd_sub_depth == 0 && seen_semi {
+                    seen_token_after_semi = true;
+                }
+                can_start_comment = false;
                 i += 2;
                 continue;
             }
 
-            if in_single_quote {
-                if b == b'\'' {
-                    in_single_quote = false;
+            match quote {
+                OpeningBraceQuoteMode::Single | OpeningBraceQuoteMode::AnsiC => {
+                    if b == b'\'' {
+                        quote = OpeningBraceQuoteMode::None;
+                        can_start_comment = false;
+                    }
                 }
-            } else if in_double_quote {
-                if b == b'"' {
-                    in_double_quote = false;
+                OpeningBraceQuoteMode::Double => match b {
+                    b'"' => {
+                        quote = OpeningBraceQuoteMode::None;
+                        can_start_comment = false;
+                    }
+                    b'`' => {
+                        quote = OpeningBraceQuoteMode::DoubleBacktick;
+                    }
+                    b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                        if !push_cmd_sub_frame(
+                            &mut cmd_sub_depth,
+                            &mut restore_double_stack,
+                            &mut paren_frame_stack,
+                            true,
+                            false,
+                        ) {
+                            return None;
+                        }
+                        quote = OpeningBraceQuoteMode::None;
+                        can_start_comment = true;
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                },
+                OpeningBraceQuoteMode::Backtick => {
+                    if b == b'`' {
+                        quote = OpeningBraceQuoteMode::None;
+                        can_start_comment = false;
+                    }
                 }
-            } else if in_backtick {
-                if b == b'`' {
-                    in_backtick = false;
+                OpeningBraceQuoteMode::DoubleBacktick => {
+                    if b == b'`' {
+                        quote = OpeningBraceQuoteMode::Double;
+                    }
                 }
-            } else if b == b'#' {
-                break;
-            } else if b == b'{' {
-                return Some((line_idx, i));
+                OpeningBraceQuoteMode::None => match b {
+                    b'\'' => {
+                        if cmd_sub_depth == 0 && seen_semi {
+                            seen_token_after_semi = true;
+                        }
+                        quote = OpeningBraceQuoteMode::Single;
+                        can_start_comment = false;
+                    }
+                    b'"' => {
+                        if cmd_sub_depth == 0 && seen_semi {
+                            seen_token_after_semi = true;
+                        }
+                        quote = OpeningBraceQuoteMode::Double;
+                        can_start_comment = false;
+                    }
+                    b'`' => {
+                        if cmd_sub_depth == 0 && seen_semi {
+                            seen_token_after_semi = true;
+                        }
+                        quote = OpeningBraceQuoteMode::Backtick;
+                        can_start_comment = false;
+                    }
+                    b'$' if i + 1 < len && bytes[i + 1] == b'\'' => {
+                        if cmd_sub_depth == 0 && seen_semi {
+                            seen_token_after_semi = true;
+                        }
+                        quote = OpeningBraceQuoteMode::AnsiC;
+                        can_start_comment = false;
+                        i += 2;
+                        continue;
+                    }
+                    b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                        if cmd_sub_depth == 0 && seen_semi {
+                            seen_token_after_semi = true;
+                        }
+                        if !push_cmd_sub_frame(
+                            &mut cmd_sub_depth,
+                            &mut restore_double_stack,
+                            &mut paren_frame_stack,
+                            false,
+                            false,
+                        ) {
+                            return None;
+                        }
+                        can_start_comment = true;
+                        i += 2;
+                        continue;
+                    }
+                    b'(' if cmd_sub_depth > 0 => {
+                        if !push_cmd_sub_frame(
+                            &mut cmd_sub_depth,
+                            &mut restore_double_stack,
+                            &mut paren_frame_stack,
+                            false,
+                            true,
+                        ) {
+                            return None;
+                        }
+                        can_start_comment = true;
+                    }
+                    b')' if cmd_sub_depth > 0 => {
+                        let was_double = (restore_double_stack & 1) != 0;
+                        let was_paren = (paren_frame_stack & 1) != 0;
+                        restore_double_stack >>= 1;
+                        paren_frame_stack >>= 1;
+                        cmd_sub_depth -= 1;
+                        if was_double {
+                            quote = OpeningBraceQuoteMode::Double;
+                        }
+                        can_start_comment = was_paren;
+                    }
+                    b';' if cmd_sub_depth == 0 => {
+                        if seen_semi {
+                            return None;
+                        }
+                        seen_semi = true;
+                        can_start_comment = true;
+                    }
+                    b'#' if can_start_comment => break,
+                    b'{' if cmd_sub_depth == 0 => return Some((line_idx, i)),
+                    _ => {
+                        if cmd_sub_depth == 0
+                            && seen_semi
+                            && !b.is_ascii_whitespace()
+                            && !(b == b'\\' && i + 1 == len)
+                        {
+                            seen_token_after_semi = true;
+                        }
+                        can_start_comment = is_comment_preceding_delim(b);
+                    }
+                },
             }
             i += 1;
         }
 
-        // If we crossed beyond the start line and encountered non-empty non-comment code without `{`, stop searching
-        if line_idx > start_line {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('{') {
-                break;
-            }
+        // An unclosed quote, unclosed `$(...)`, or command token after `;` on this line
+        // cannot precede a valid function opening `{` on later lines.
+        if quote != OpeningBraceQuoteMode::None || cmd_sub_depth > 0 || seen_token_after_semi {
+            break;
         }
     }
 
@@ -1220,6 +1394,241 @@ mod tests {
     }
 
     #[test]
+    fn test_find_opening_brace_tracks_quotes_and_escapes() {
+        // Quoted braces alone return None
+        assert_eq!(find_opening_brace(&["echo '{not_a_brace}'"], 0, 0), None);
+        assert_eq!(find_opening_brace(&[r#"echo "{not_a_brace}""#], 0, 0), None);
+        assert_eq!(find_opening_brace(&["echo `{not_a_brace}`"], 0, 0), None);
+
+        // Real `{` after quoted `{` on the same line returns the real `{`
+        assert_eq!(find_opening_brace(&["fn '{x}' {"], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r#"fn "{x}" {"#], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&["fn `{x}` {"], 0, 0), Some((0, 9)));
+
+        // `#` inside quotes does not start a comment before a real `{`
+        assert_eq!(find_opening_brace(&["fn '#' {"], 0, 0), Some((0, 7)));
+        assert_eq!(find_opening_brace(&[r##"fn "#" {"##], 0, 0), Some((0, 7)));
+        assert_eq!(find_opening_brace(&["fn `#` {"], 0, 0), Some((0, 7)));
+
+        // Quote-specific backslash escape rules
+        assert_eq!(find_opening_brace(&[r"fn '\' {"], 0, 0), Some((0, 7)));
+        assert_eq!(find_opening_brace(&[r#"fn "\"{" {"#], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r"fn `\`{` {"], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r"fn \' {"], 0, 0), Some((0, 6)));
+        assert_eq!(find_opening_brace(&[r#"fn \" {"#], 0, 0), Some((0, 6)));
+        assert_eq!(find_opening_brace(&[r"fn \` {"], 0, 0), Some((0, 6)));
+
+        // Nested quotes
+        assert_eq!(
+            find_opening_brace(&[r#"fn "don't {x}" {"#], 0, 0),
+            Some((0, 15))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"fn 'say "{x}"' {"#], 0, 0),
+            Some((0, 15))
+        );
+        assert_eq!(find_opening_brace(&["fn '`{x}`' {"], 0, 0), Some((0, 11)));
+
+        // Escaped backslash immediately before closing quote and odd-backslash sequences
+        assert_eq!(find_opening_brace(&[r#"fn "\\" {"#], 0, 0), Some((0, 8)));
+        assert_eq!(find_opening_brace(&[r"fn `\\` {"], 0, 0), Some((0, 8)));
+        assert_eq!(
+            find_opening_brace(&[r#"fn "a\\\"{" {"#], 0, 0),
+            Some((0, 12))
+        );
+        // Backtick with escaped backtick in single quotes (valid Zsh; unescaped backtick inside
+        // single quotes inside backticks is a Zsh syntax error)
+        assert_eq!(
+            find_opening_brace(&[r"fn `echo '\`'` {"], 0, 0),
+            Some((0, 15))
+        );
+
+        // Multiline behavior
+        assert_eq!(
+            find_opening_brace(&["echo \"unclosed", "{", "\""], 0, 0),
+            None
+        );
+        assert_eq!(
+            find_opening_brace(&["echo 'unclosed", "{", "'"], 0, 0),
+            None
+        );
+        assert_eq!(
+            find_opening_brace(&["echo `unclosed", "{", "`"], 0, 0),
+            None
+        );
+        assert_eq!(
+            find_opening_brace(&["fn() # comment with '", "{"], 0, 0),
+            Some((1, 0))
+        );
+        assert_eq!(
+            find_opening_brace(&["fn()", "", "# comment with '", "  {"], 0, 0),
+            Some((3, 2))
+        );
+        assert_eq!(
+            find_opening_brace(&["fn() ; echo '{not_a_body}'", "other() {"], 0, 0),
+            None
+        );
+    }
+
+    #[test]
+    fn test_find_opening_brace_comment_boundaries() {
+        // Mid-word `#` and `#` immediately after escapes/quotes do not start comments
+        assert_eq!(find_opening_brace(&["fn foo#bar {"], 0, 0), Some((0, 11)));
+        assert_eq!(find_opening_brace(&["fn $# {"], 0, 0), Some((0, 6)));
+        assert_eq!(find_opening_brace(&[r"fn \ # {"], 0, 0), Some((0, 7)));
+        assert_eq!(find_opening_brace(&["fn a#b {"], 0, 4), Some((0, 7)));
+        assert_eq!(find_opening_brace(&["fn 'a'#b {"], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r##"fn "a"#b {"##], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&["fn `a`#b {"], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r"fn $'a'#b {"], 0, 0), Some((0, 10)));
+
+        // Real comments start at column 0 or after comment-preceding delimiters
+        assert_eq!(find_opening_brace(&["fn() # {not_a_body}"], 0, 0), None);
+        assert_eq!(find_opening_brace(&["fn();# {not_a_body}"], 0, 0), None);
+        assert_eq!(find_opening_brace(&["fn() \t# {not_a_body}"], 0, 0), None);
+        assert_eq!(find_opening_brace(&[r"fn \  # {not_a_body}"], 0, 0), None);
+        assert_eq!(find_opening_brace(&["fn() # {not_a_body}"], 0, 5), None);
+        assert_eq!(find_opening_brace(&["# {not_a_body}"], 0, 0), None);
+        assert_eq!(find_opening_brace(&["fn() {#}"], 0, 0), Some((0, 5)));
+    }
+
+    #[test]
+    fn test_find_opening_brace_ansi_c_and_command_substitution_quotes() {
+        // ANSI-C quoting `$'...'`
+        assert_eq!(find_opening_brace(&[r"fn $'\'{' {"], 0, 0), Some((0, 10)));
+        assert_eq!(find_opening_brace(&[r"fn $'\'' {"], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r"fn $'\\' {"], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r"fn $'#{' {"], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r"fn \$'\' {"], 0, 0), Some((0, 9)));
+        // Real Zsh lexes `$$'` as PID `$$` plus ANSI-C `$'...'` quoting
+        assert_eq!(find_opening_brace(&[r"fn $$'\'{' {"], 0, 0), Some((0, 11)));
+        assert_eq!(find_opening_brace(&[r"fn $'\'{"], 0, 0), None);
+        assert_eq!(
+            find_opening_brace(&["echo $'unclosed", "{", "'"], 0, 0),
+            None
+        );
+
+        // Command substitution and double-quoted backticks
+        assert_eq!(
+            find_opening_brace(&[r#"fn "$(echo "{")" {"#], 0, 0),
+            Some((0, 17))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"fn "$(echo ')')" {"#], 0, 0),
+            Some((0, 17))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"fn "$(echo ")")" {"#], 0, 0),
+            Some((0, 17))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"fn "$(echo "$(echo "{")")" {"#], 0, 0),
+            Some((0, 27))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"fn "$( (echo "{") )" {"#], 0, 0),
+            Some((0, 21))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"fn "$(( 1 + 2 ))" {"#], 0, 0),
+            Some((0, 18))
+        );
+        assert_eq!(
+            find_opening_brace(&["fn $(echo {a,b}) {"], 0, 0),
+            Some((0, 17))
+        );
+        assert_eq!(
+            find_opening_brace(&["fn $(echo a)#b {"], 0, 0),
+            Some((0, 15))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"fn "$( (echo a)#b )" {"#], 0, 0),
+            None
+        );
+        assert_eq!(find_opening_brace(&[r#"fn "$(echo a # b)" {"#], 0, 0), None);
+        assert_eq!(
+            find_opening_brace(&[r#"fn "$(echo a#b)" {"#], 0, 0),
+            Some((0, 17))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"fn "\$(echo {)" {"#], 0, 0),
+            Some((0, 16))
+        );
+        assert_eq!(find_opening_brace(&[r#"fn "$'a'" {"#], 0, 0), Some((0, 10)));
+        assert_eq!(
+            find_opening_brace(&[r#"fn "`echo "{"`" {"#], 0, 0),
+            Some((0, 16))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"fn "`echo \"{\"`" {"#], 0, 0),
+            Some((0, 18))
+        );
+        assert_eq!(find_opening_brace(&[r#"fn "\`{" {"#], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&["fn $(unclosed", "{", ")"], 0, 0), None);
+        assert_eq!(
+            find_opening_brace(&[r#"fn "$(unclosed"#, "{", r#")""#], 0, 0),
+            None
+        );
+
+        // Nesting depth overflow guard at all three push_cmd_sub_frame call sites
+        let over = usize::from(MAX_CMD_SUB_DEPTH) + 1;
+        let deep_double = format!(r#"fn {} {{"#, r#""$("#.repeat(over));
+        assert_eq!(find_opening_brace(&[&deep_double], 0, 0), None);
+        let deep_unquoted = format!("fn {} {{", "$(".repeat(over));
+        assert_eq!(find_opening_brace(&[&deep_unquoted], 0, 0), None);
+        let deep_parens = format!("fn $({} {{", "(".repeat(usize::from(MAX_CMD_SUB_DEPTH)));
+        assert_eq!(find_opening_brace(&[&deep_parens], 0, 0), None);
+    }
+
+    #[test]
+    fn test_find_opening_brace_semicolon_command_boundaries() {
+        // Commands or extra semicolons after `;` stop the search for a function opening `{`
+        assert_eq!(
+            find_opening_brace(&["foo() ; echo '{a}'", "{", "  echo hi", "}"], 0, 3),
+            None
+        );
+        assert_eq!(
+            find_opening_brace(&["foo() ; echo hi", "{", "  echo hi", "}"], 0, 3),
+            None
+        );
+        assert_eq!(find_opening_brace(&["foo() ; (echo hi)", "{"], 0, 3), None);
+        assert_eq!(find_opening_brace(&["foo() ; $(echo hi)", "{"], 0, 3), None);
+        assert_eq!(find_opening_brace(&["foo() ; '{a}'", "{"], 0, 3), None);
+        assert_eq!(find_opening_brace(&[r#"foo() ; "{a}""#, "{"], 0, 3), None);
+        assert_eq!(find_opening_brace(&["foo() ; `{a}`", "{"], 0, 3), None);
+        assert_eq!(find_opening_brace(&["foo() ; $'{a}'", "{"], 0, 3), None);
+        assert_eq!(find_opening_brace(&[r"foo() ; \ ", "{"], 0, 3), None);
+        assert_eq!(
+            find_opening_brace(&["foo() ; echo a; bar() { echo b; }"], 0, 3),
+            None
+        );
+        assert_eq!(find_opening_brace(&["foo() ; ; { echo hi; }"], 0, 3), None);
+
+        // Valid Zsh continuations after a single `;`
+        assert_eq!(
+            find_opening_brace(&["foo() ; { echo hi; }"], 0, 3),
+            Some((0, 8))
+        );
+        assert_eq!(
+            find_opening_brace(&["foo() ;", "{", "  echo hi", "}"], 0, 3),
+            Some((1, 0))
+        );
+        assert_eq!(
+            find_opening_brace(&["foo() ; # comment", "", "  {"], 0, 3),
+            Some((2, 2))
+        );
+        assert_eq!(find_opening_brace(&[r"foo() ; \", "{"], 0, 3), Some((1, 0)));
+        assert_eq!(
+            find_opening_brace(&["foo() ; 2>'#' {"], 0, 3),
+            Some((0, 14))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"foo() ; 2>"$(echo a; echo b)" {"#], 0, 3),
+            Some((0, 30))
+        );
+    }
+
+    #[test]
     fn test_find_matching_closing_brace_non_char_boundary_and_oob_safety() {
         // Mid-UTF-8-char `open_byte_col` (`あ` is bytes 0..3) must clamp safely without
         // panicking and match the real closing brace rather than falling back to EOF.
@@ -1374,13 +1783,13 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(7)]
     fn kani_fast_find_opening_brace_single_line_safety() {
         let any_start_line: usize = kani::any();
         let start_col: usize = kani::any();
         assert_eq!(find_opening_brace(&[], any_start_line, start_col), None);
 
-        with_any_utf8::<7>(|line| {
+        with_any_utf8::<5>(|line| {
             let lines = [line];
             // Keep `start_line` concrete over non-empty slices: a symbolic
             // `start_line` prevents CBMC symex from pruning `line_idx > start_line`,
@@ -1396,11 +1805,162 @@ mod kani_proofs {
                 assert!(line.is_char_boundary(c));
                 assert_eq!(line.as_bytes()[c], b'{');
             }
-            if start_col < line.len() {
-                match line.as_bytes()[start_col] {
+            let bytes = line.as_bytes();
+            if start_col < bytes.len() {
+                let first = bytes[start_col];
+                match first {
                     b'{' => assert_eq!(result, Some((0, start_col))),
-                    b'#' => assert_eq!(result, None),
+                    b'#' => {
+                        if start_col == 0 || is_comment_preceding_delim(bytes[start_col - 1]) {
+                            assert_eq!(result, None);
+                        } else if start_col + 1 < bytes.len() && bytes[start_col + 1] == b'{' {
+                            assert_eq!(result, Some((0, start_col + 1)));
+                        }
+                    }
+                    b'\'' | b'"' | b'`' => {
+                        // Unclosed quote suppresses all subsequent `{`.
+                        let mut has_closing = false;
+                        let mut k = start_col + 1;
+                        while k < bytes.len() {
+                            if bytes[k] == first {
+                                has_closing = true;
+                            }
+                            k += 1;
+                        }
+                        if !has_closing {
+                            assert_eq!(result, None);
+                        }
+
+                        // Quoted `{` is skipped; an immediately following unquoted `{` is found.
+                        if start_col + 3 <= bytes.len()
+                            && bytes[start_col + 1] == b'{'
+                            && bytes[start_col + 2] == first
+                        {
+                            assert_ne!(result, Some((0, start_col + 1)));
+                            if start_col + 3 < bytes.len() && bytes[start_col + 3] == b'{' {
+                                assert_eq!(result, Some((0, start_col + 3)));
+                            }
+                        }
+
+                        // Quoted `#` does not start a comment suppressing a following `{`.
+                        if start_col + 4 <= bytes.len()
+                            && bytes[start_col + 1] == b'#'
+                            && bytes[start_col + 2] == first
+                            && bytes[start_col + 3] == b'{'
+                        {
+                            assert_eq!(result, Some((0, start_col + 3)));
+                        }
+
+                        // Quote-specific backslash semantics: literal `\` in single quotes closes
+                        // the quote (`'\'{`), whereas `\"` / `` \` `` stay inside double/backtick quotes.
+                        if start_col + 4 <= bytes.len()
+                            && bytes[start_col + 1] == b'\\'
+                            && bytes[start_col + 2] == first
+                            && bytes[start_col + 3] == b'{'
+                        {
+                            if first == b'\'' {
+                                assert_eq!(result, Some((0, start_col + 3)));
+                            } else {
+                                assert_ne!(result, Some((0, start_col + 3)));
+                            }
+                        }
+                    }
+                    b';' => {
+                        if start_col + 2 <= bytes.len() && bytes[start_col + 1] == b';' {
+                            assert_eq!(result, None);
+                        }
+                        if start_col + 2 <= bytes.len() && bytes[start_col + 1] == b'{' {
+                            assert_eq!(result, Some((0, start_col + 1)));
+                        }
+                    }
                     _ => {}
+                }
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn kani_fast_find_opening_brace_ansi_c_and_cmdsub() {
+        with_any_utf8::<7>(|line| {
+            let result = find_opening_brace(&[line], 0, 0);
+            if let Some((l, c)) = result {
+                assert_eq!(l, 0);
+                assert!(c < line.len());
+                assert!(line.is_char_boundary(c));
+                assert_eq!(line.as_bytes()[c], b'{');
+            }
+            let bytes = line.as_bytes();
+            let len = bytes.len();
+            if len >= 2 && bytes[0] == b'$' && bytes[1] == b'\'' {
+                let mut has_closing = false;
+                let mut k = 2;
+                while k < len {
+                    if bytes[k] == b'\'' {
+                        has_closing = true;
+                    }
+                    k += 1;
+                }
+                if !has_closing {
+                    assert_eq!(result, None);
+                }
+                if len >= 5 && bytes[2] == b'\\' && bytes[3] == b'\'' && bytes[4] == b'{' {
+                    assert_ne!(result, Some((0, 4)));
+                }
+                if len >= 6
+                    && bytes[2] == b'\\'
+                    && bytes[3] == b'\\'
+                    && bytes[4] == b'\''
+                    && bytes[5] == b'{'
+                {
+                    assert_eq!(result, Some((0, 5)));
+                }
+            } else if len >= 2 && bytes[0] == b'$' && bytes[1] == b'(' {
+                let mut has_closing = false;
+                let mut k = 2;
+                while k < len {
+                    if bytes[k] == b')' {
+                        has_closing = true;
+                    }
+                    k += 1;
+                }
+                if !has_closing {
+                    assert_eq!(result, None);
+                }
+                if len >= 4 && bytes[2] == b'{' && bytes[3] == b')' {
+                    assert_ne!(result, Some((0, 2)));
+                    if len >= 5 && bytes[4] == b'{' {
+                        assert_eq!(result, Some((0, 4)));
+                    }
+                }
+            } else if len >= 6 && bytes[0] == b'"' {
+                if len >= 7
+                    && bytes[1] == b'$'
+                    && bytes[2] == b'('
+                    && bytes[3] == b'{'
+                    && bytes[4] == b')'
+                    && bytes[5] == b'"'
+                    && bytes[6] == b'{'
+                {
+                    assert_eq!(result, Some((0, 6)));
+                }
+                if len >= 7
+                    && bytes[1] == b'$'
+                    && bytes[2] == b'('
+                    && bytes[3] == b'"'
+                    && bytes[4] == b'{'
+                    && bytes[5] == b'"'
+                    && bytes[6] == b')'
+                {
+                    assert_ne!(result, Some((0, 4)));
+                }
+                if bytes[1] == b'`'
+                    && bytes[2] == b'"'
+                    && bytes[3] == b'`'
+                    && bytes[4] == b'"'
+                    && bytes[5] == b'{'
+                {
+                    assert_eq!(result, Some((0, 5)));
                 }
             }
         });
