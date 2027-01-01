@@ -91,15 +91,9 @@ impl DocumentState {
         let mut new_text = self.text.clone();
         for change in changes {
             if let Some(range) = change.range {
-                let start_offset = position_to_byte_offset(&new_text, range.start)
+                let byte_range = resolve_change_byte_range(&new_text, range)
                     .ok_or(DocumentError::InvalidRange(range))?;
-                let end_offset = position_to_byte_offset(&new_text, range.end)
-                    .ok_or(DocumentError::InvalidRange(range))?;
-
-                if start_offset > end_offset || end_offset > new_text.len() {
-                    return Err(DocumentError::InvalidRange(range));
-                }
-                new_text.replace_range(start_offset..end_offset, &change.text);
+                new_text.replace_range(byte_range, &change.text);
             } else {
                 new_text = change.text;
             }
@@ -302,34 +296,51 @@ impl DocumentManager {
     }
 }
 
+/// Resolves an LSP `Range` to a validated byte range within `text`.
+///
+/// Rejects inverted ranges (`range.start > range.end`) before resolving positions so
+/// end-of-line or mid-surrogate clamping cannot collapse an inverted range into an empty edit.
+fn resolve_change_byte_range(text: &str, range: Range) -> Option<std::ops::Range<usize>> {
+    if (range.start.line, range.start.character) > (range.end.line, range.end.character) {
+        return None;
+    }
+
+    let start_offset = position_to_byte_offset(text, range.start)?;
+    let end_offset = position_to_byte_offset(text, range.end)?;
+
+    (start_offset <= end_offset && end_offset <= text.len()).then_some(start_offset..end_offset)
+}
+
 /// Converts an LSP `Position` (line and UTF-16 character offset) to a byte offset within `text`.
 pub fn position_to_byte_offset(text: &str, position: Position) -> Option<usize> {
-    let mut line_offset = 0;
-    for _ in 0..position.line {
-        line_offset = text[line_offset..].find('\n')? + line_offset + 1;
-    }
-
-    let line_text = &text[line_offset..].lines().next().unwrap_or("");
+    let target_line = position.line as usize;
     let utf16_offset = position.character as usize;
-    let mut byte_offset = 0;
+    let bytes = text.as_bytes();
+    let mut current_line = 0;
     let mut utf16_count = 0;
+    let mut i = 0;
 
-    for (i, c) in line_text.char_indices() {
-        if utf16_count >= utf16_offset {
-            byte_offset = i;
-            break;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if current_line < target_line {
+            if b == b'\n' {
+                current_line += 1;
+            }
+        } else {
+            if b == b'\n' || (b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n') {
+                return Some(i);
+            }
+            if (b & 0xC0) != 0x80 {
+                if utf16_count >= utf16_offset {
+                    return Some(i);
+                }
+                utf16_count += if b >= 0xF0 { 2 } else { 1 };
+            }
         }
-        utf16_count += c.len_utf16();
-        if utf16_count >= utf16_offset {
-            byte_offset = i + c.len_utf8();
-            break;
-        }
-    }
-    if utf16_count < utf16_offset {
-        byte_offset = line_text.len();
+        i += 1;
     }
 
-    Some(line_offset + byte_offset)
+    (current_line == target_line).then_some(bytes.len())
 }
 
 #[cfg(test)]
@@ -480,6 +491,12 @@ mod tests {
     #[case("\r\n\r\n", 1, 0, Some(2))]
     #[case("\r\n\r\n", 2, 0, Some(4))]
     #[case("\r\n\r\n", 3, 0, None)]
+    // 8. Bare CR parity with `str::lines()`
+    #[case("abc\r", 0, 10, Some(4))]
+    #[case("abc\r", 0, 3, Some(3))]
+    #[case("a\rb\nc", 0, 10, Some(3))]
+    #[case("a\r\r\n", 0, 10, Some(2))]
+    #[case("🎉\r\n", 0, 1, Some(4))]
     fn test_position_to_byte_offset_line_endings(
         #[case] text: &str,
         #[case] line: u32,
@@ -1259,12 +1276,211 @@ mod tests {
         assert!(res.is_ok() || matches!(res, Err(DocumentError::InvalidRange(_))));
         assert!(std::str::from_utf8(state_surrogate.text().as_bytes()).is_ok());
     }
+
+    #[test]
+    fn test_document_state_apply_changes_rejects_clamped_inverted_ranges() {
+        let uri = Url::parse("file:///clamped_inverted.zsh").unwrap();
+
+        let cases = [
+            // Past-EOL clamping on a single line (both endpoints clamp to byte offset 2)
+            ("ab", Range::new(Position::new(0, 10), Position::new(0, 5))),
+            ("ab", Range::new(Position::new(0, 3), Position::new(0, 2))),
+            // Empty document (both endpoints clamp to byte offset 0)
+            ("", Range::new(Position::new(0, 1), Position::new(0, 0))),
+            // Mid-surrogate clamping ("🎉" is 2 UTF-16 units; cols 1 and 2 both map to byte 4)
+            (
+                "🎉abc",
+                Range::new(Position::new(0, 2), Position::new(0, 1)),
+            ),
+            // Mid-surrogate clamping ("😊" spans cols 2..4; cols 3 and 4 both map to byte 8)
+            (
+                "あa😊b",
+                Range::new(Position::new(0, 4), Position::new(0, 3)),
+            ),
+            // CRLF past-EOL clamping (both endpoints clamp to line end byte offset 2)
+            (
+                "ab\r\ncd",
+                Range::new(Position::new(0, 10), Position::new(0, 3)),
+            ),
+        ];
+
+        for (initial, range) in cases {
+            let mut state = DocumentState::new(uri.clone(), 1, initial.to_string());
+            let err = state
+                .apply_changes(
+                    2,
+                    vec![TextDocumentContentChangeEvent {
+                        range: Some(range),
+                        range_length: None,
+                        text: "X".to_string(),
+                    }],
+                )
+                .unwrap_err();
+            assert_eq!(err, DocumentError::InvalidRange(range));
+            assert_eq!(state.text(), initial);
+            assert_eq!(state.version(), 1);
+        }
+
+        // Atomic rollback on batch changes: valid edit followed by clamped inverted range
+        let mut state = DocumentState::new(uri, 1, "FOO=1\n".to_string());
+        let idx1 = state.index();
+        let inverted_range = Range::new(Position::new(0, 10), Position::new(0, 5));
+        let err = state
+            .apply_changes(
+                2,
+                vec![
+                    TextDocumentContentChangeEvent {
+                        range: Some(Range::new(Position::new(0, 0), Position::new(0, 3))),
+                        range_length: None,
+                        text: "BAR".to_string(),
+                    },
+                    TextDocumentContentChangeEvent {
+                        range: Some(inverted_range),
+                        range_length: None,
+                        text: "X".to_string(),
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(err, DocumentError::InvalidRange(inverted_range));
+        assert_eq!(state.text(), "FOO=1\n");
+        assert_eq!(state.version(), 1);
+        assert!(Arc::ptr_eq(&idx1, &state.index()));
+    }
+
+    #[test]
+    fn test_document_state_apply_changes_allows_clamped_non_inverted_ranges() {
+        let uri = Url::parse("file:///clamped_valid.zsh").unwrap();
+
+        let cases = [
+            (
+                "ab",
+                Range::new(Position::new(0, 5), Position::new(0, 10)),
+                "X",
+                "abX",
+            ),
+            (
+                "ab",
+                Range::new(Position::new(0, 10), Position::new(0, 10)),
+                "!",
+                "ab!",
+            ),
+            (
+                "🎉abc",
+                Range::new(Position::new(0, 1), Position::new(0, 2)),
+                "X",
+                "🎉Xabc",
+            ),
+        ];
+
+        for (initial, range, replacement, expected) in cases {
+            let mut state = DocumentState::new(uri.clone(), 1, initial.to_string());
+            let res = state.apply_changes(
+                2,
+                vec![TextDocumentContentChangeEvent {
+                    range: Some(range),
+                    range_length: None,
+                    text: replacement.to_string(),
+                }],
+            );
+            assert!(res.is_ok());
+            assert_eq!(state.text(), expected);
+            assert!(std::str::from_utf8(state.text().as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_resolve_change_byte_range() {
+        // Valid same-line and cross-line ranges
+        assert_eq!(
+            resolve_change_byte_range(
+                "line1\nline2",
+                Range::new(Position::new(0, 1), Position::new(0, 4))
+            ),
+            Some(1..4)
+        );
+        assert_eq!(
+            resolve_change_byte_range(
+                "line1\nline2",
+                Range::new(Position::new(0, 3), Position::new(1, 2))
+            ),
+            Some(3..8)
+        );
+
+        // Inverted same-line (in-bounds, past-EOL clamped, mid-surrogate clamped)
+        assert_eq!(
+            resolve_change_byte_range(
+                "abcdef",
+                Range::new(Position::new(0, 4), Position::new(0, 2))
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_change_byte_range("ab", Range::new(Position::new(0, 10), Position::new(0, 5))),
+            None
+        );
+        assert_eq!(
+            resolve_change_byte_range(
+                "🎉abc",
+                Range::new(Position::new(0, 2), Position::new(0, 1))
+            ),
+            None
+        );
+
+        // Inverted cross-line (in-bounds and out-of-bounds start.line)
+        assert_eq!(
+            resolve_change_byte_range(
+                "line1\nline2",
+                Range::new(Position::new(1, 0), Position::new(0, 2))
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_change_byte_range(
+                "line1\nline2",
+                Range::new(Position::new(5, 0), Position::new(0, 0))
+            ),
+            None
+        );
+
+        // Non-inverted with out-of-bounds start.line or end.line
+        assert_eq!(
+            resolve_change_byte_range(
+                "line1\nline2",
+                Range::new(Position::new(5, 0), Position::new(5, 1))
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_change_byte_range(
+                "line1\nline2",
+                Range::new(Position::new(0, 0), Position::new(5, 0))
+            ),
+            None
+        );
+
+        // CRLF past-EOL non-inverted vs inverted
+        assert_eq!(
+            resolve_change_byte_range(
+                "ab\r\ncd",
+                Range::new(Position::new(0, 5), Position::new(0, 10))
+            ),
+            Some(2..2)
+        );
+        assert_eq!(
+            resolve_change_byte_range(
+                "ab\r\ncd",
+                Range::new(Position::new(0, 10), Position::new(0, 5))
+            ),
+            None
+        );
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
-    use crate::kani_utils::with_any_utf8;
+    use crate::kani_utils::{any_range, with_any_utf8};
 
     #[kani::proof]
     #[kani::unwind(11)]
@@ -1305,6 +1521,44 @@ mod kani_proofs {
                 && bytes[7] == b'\\'
             {
                 assert!(has_cont);
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_resolve_change_byte_range_safety_and_invariants() {
+        with_any_utf8::<6>(|text| {
+            let range = any_range();
+            let is_inverted =
+                (range.start.line, range.start.character) > (range.end.line, range.end.character);
+
+            let mut newline_count: u32 = 0;
+            let bytes = text.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    newline_count += 1;
+                }
+                i += 1;
+            }
+
+            match resolve_change_byte_range(text, range) {
+                Some(byte_range) => {
+                    // 1. Regression invariant: inverted LSP ranges must never resolve to Some.
+                    assert!(!is_inverted);
+                    assert!(range.end.line <= newline_count);
+
+                    // 2. Slice & UTF-8 boundary safety for `String::replace_range`.
+                    assert!(byte_range.start <= byte_range.end);
+                    assert!(byte_range.end <= text.len());
+                    assert!(text.is_char_boundary(byte_range.start));
+                    assert!(text.is_char_boundary(byte_range.end));
+                }
+                None => {
+                    // 3. Completeness: valid non-inverted in-bounds ranges are never falsely rejected.
+                    assert!(is_inverted || range.end.line > newline_count);
+                }
             }
         });
     }
