@@ -864,6 +864,7 @@ mod tests {
             detect_heredoc_delimiter(r"echo \\${var#prefix} <<'END_DOC'"),
             Some("END_DOC".to_string())
         );
+        assert_eq!(detect_heredoc_delimiter(r"echo $\{ # <<EOF"), None);
     }
 
     #[test]
