@@ -496,7 +496,9 @@ mod tests {
     #[case("abc\r", 0, 3, Some(3))]
     #[case("a\rb\nc", 0, 10, Some(3))]
     #[case("a\r\r\n", 0, 10, Some(2))]
+    // 9. Mid-surrogate clamping immediately before CRLF
     #[case("🎉\r\n", 0, 1, Some(4))]
+    #[case("🎉\r\n", 0, 2, Some(4))]
     fn test_position_to_byte_offset_line_endings(
         #[case] text: &str,
         #[case] line: u32,
@@ -1384,6 +1386,7 @@ mod tests {
                 }],
             );
             assert!(res.is_ok());
+            assert_eq!(state.version(), 2);
             assert_eq!(state.text(), expected);
             assert!(std::str::from_utf8(state.text().as_bytes()).is_ok());
         }
@@ -1554,9 +1557,19 @@ mod kani_proofs {
                     assert!(byte_range.end <= text.len());
                     assert!(text.is_char_boundary(byte_range.start));
                     assert!(text.is_char_boundary(byte_range.end));
+
+                    // 3. CRLF integrity: neither endpoint may split a `\r\n` line terminator.
+                    let splits_crlf = |idx: usize| {
+                        idx > 0
+                            && idx < bytes.len()
+                            && bytes[idx - 1] == b'\r'
+                            && bytes[idx] == b'\n'
+                    };
+                    assert!(!splits_crlf(byte_range.start));
+                    assert!(!splits_crlf(byte_range.end));
                 }
                 None => {
-                    // 3. Completeness: valid non-inverted in-bounds ranges are never falsely rejected.
+                    // 4. Completeness: valid non-inverted in-bounds ranges are never falsely rejected.
                     assert!(is_inverted || range.end.line > newline_count);
                 }
             }
