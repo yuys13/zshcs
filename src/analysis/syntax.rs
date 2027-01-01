@@ -840,13 +840,26 @@ pub fn find_matching_closing_brace(
     (last_line_idx, end_u16)
 }
 
-/// Searches forward for the first opening `{` starting from `start_line` and `start_byte_col`.
+/// Searches forward for the first opening `{` starting from `start_line` and `start_byte_col`,
+/// skipping `{` and `#` inside single quotes, double quotes, backticks, and backslash escapes.
 pub fn find_opening_brace(
     lines: &[&str],
     start_line: usize,
     start_byte_col: usize,
 ) -> Option<(usize, usize)> {
     for (line_idx, line) in lines.iter().enumerate().skip(start_line) {
+        // Beyond the starting line, only blank/comment lines or a line starting with `{`
+        // can continue a function header; unrelated commands/declarations stop the search.
+        if line_idx > start_line {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if !trimmed.starts_with('{') {
+                break;
+            }
+        }
+
         let bytes = line.as_bytes();
         let len = bytes.len();
         let col = if line_idx == start_line {
@@ -880,20 +893,22 @@ pub fn find_opening_brace(
                 if b == b'`' {
                     in_backtick = false;
                 }
-            } else if b == b'#' {
-                break;
-            } else if b == b'{' {
-                return Some((line_idx, i));
+            } else {
+                match b {
+                    b'\'' => in_single_quote = true,
+                    b'"' => in_double_quote = true,
+                    b'`' => in_backtick = true,
+                    b'#' => break,
+                    b'{' => return Some((line_idx, i)),
+                    _ => {}
+                }
             }
             i += 1;
         }
 
-        // If we crossed beyond the start line and encountered non-empty non-comment code without `{`, stop searching
-        if line_idx > start_line {
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with('{') {
-                break;
-            }
+        // An unclosed quote on this line cannot precede a valid function opening `{` on later lines.
+        if in_single_quote || in_double_quote || in_backtick {
+            break;
         }
     }
 
@@ -1220,6 +1235,61 @@ mod tests {
     }
 
     #[test]
+    fn test_find_opening_brace_tracks_quotes_and_escapes() {
+        // Quoted braces alone return None
+        assert_eq!(find_opening_brace(&["echo '{not_a_brace}'"], 0, 0), None);
+        assert_eq!(find_opening_brace(&[r#"echo "{not_a_brace}""#], 0, 0), None);
+        assert_eq!(find_opening_brace(&["echo `{not_a_brace}`"], 0, 0), None);
+
+        // Real `{` after quoted `{` on the same line returns the real `{`
+        assert_eq!(find_opening_brace(&["fn '{x}' {"], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r#"fn "{x}" {"#], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&["fn `{x}` {"], 0, 0), Some((0, 9)));
+
+        // `#` inside quotes does not start a comment before a real `{`
+        assert_eq!(find_opening_brace(&["fn '#' {"], 0, 0), Some((0, 7)));
+        assert_eq!(find_opening_brace(&[r##"fn "#" {"##], 0, 0), Some((0, 7)));
+        assert_eq!(find_opening_brace(&["fn `#` {"], 0, 0), Some((0, 7)));
+
+        // Quote-specific backslash escape rules
+        assert_eq!(find_opening_brace(&[r"fn '\' {"], 0, 0), Some((0, 7)));
+        assert_eq!(find_opening_brace(&[r#"fn "\"{" {"#], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r"fn `\`{` {"], 0, 0), Some((0, 9)));
+        assert_eq!(find_opening_brace(&[r"fn \' {"], 0, 0), Some((0, 6)));
+        assert_eq!(find_opening_brace(&[r#"fn \" {"#], 0, 0), Some((0, 6)));
+        assert_eq!(find_opening_brace(&[r"fn \` {"], 0, 0), Some((0, 6)));
+
+        // Nested quotes
+        assert_eq!(
+            find_opening_brace(&[r#"fn "don't {x}" {"#], 0, 0),
+            Some((0, 15))
+        );
+        assert_eq!(
+            find_opening_brace(&[r#"fn 'say "{x}"' {"#], 0, 0),
+            Some((0, 15))
+        );
+        assert_eq!(find_opening_brace(&["fn '`{x}`' {"], 0, 0), Some((0, 11)));
+
+        // Multiline behavior
+        assert_eq!(
+            find_opening_brace(&["echo \"unclosed", "{", "\""], 0, 0),
+            None
+        );
+        assert_eq!(
+            find_opening_brace(&["fn() # comment with '", "{"], 0, 0),
+            Some((1, 0))
+        );
+        assert_eq!(
+            find_opening_brace(&["fn()", "", "# comment with '", "  {"], 0, 0),
+            Some((3, 2))
+        );
+        assert_eq!(
+            find_opening_brace(&["fn() ; echo '{not_a_body}'", "other() {"], 0, 0),
+            None
+        );
+    }
+
+    #[test]
     fn test_find_matching_closing_brace_non_char_boundary_and_oob_safety() {
         // Mid-UTF-8-char `open_byte_col` (`あ` is bytes 0..3) must clamp safely without
         // panicking and match the real closing brace rather than falling back to EOF.
@@ -1396,10 +1466,60 @@ mod kani_proofs {
                 assert!(line.is_char_boundary(c));
                 assert_eq!(line.as_bytes()[c], b'{');
             }
-            if start_col < line.len() {
-                match line.as_bytes()[start_col] {
+            let bytes = line.as_bytes();
+            if start_col < bytes.len() {
+                let first = bytes[start_col];
+                match first {
                     b'{' => assert_eq!(result, Some((0, start_col))),
                     b'#' => assert_eq!(result, None),
+                    b'\'' | b'"' | b'`' => {
+                        // Unclosed quote suppresses all subsequent `{`.
+                        let mut has_closing = false;
+                        let mut k = start_col + 1;
+                        while k < bytes.len() {
+                            if bytes[k] == first {
+                                has_closing = true;
+                            }
+                            k += 1;
+                        }
+                        if !has_closing {
+                            assert_eq!(result, None);
+                        }
+
+                        // Quoted `{` is skipped; an immediately following unquoted `{` is found.
+                        if start_col + 3 <= bytes.len()
+                            && bytes[start_col + 1] == b'{'
+                            && bytes[start_col + 2] == first
+                        {
+                            assert_ne!(result, Some((0, start_col + 1)));
+                            if start_col + 3 < bytes.len() && bytes[start_col + 3] == b'{' {
+                                assert_eq!(result, Some((0, start_col + 3)));
+                            }
+                        }
+
+                        // Quoted `#` does not start a comment suppressing a following `{`.
+                        if start_col + 4 <= bytes.len()
+                            && bytes[start_col + 1] == b'#'
+                            && bytes[start_col + 2] == first
+                            && bytes[start_col + 3] == b'{'
+                        {
+                            assert_eq!(result, Some((0, start_col + 3)));
+                        }
+
+                        // Quote-specific backslash semantics: literal `\` in single quotes closes
+                        // the quote (`'\'{`), whereas `\"` / `` \` `` stay inside double/backtick quotes.
+                        if start_col + 4 <= bytes.len()
+                            && bytes[start_col + 1] == b'\\'
+                            && bytes[start_col + 2] == first
+                            && bytes[start_col + 3] == b'{'
+                        {
+                            if first == b'\'' {
+                                assert_eq!(result, Some((0, start_col + 3)));
+                            } else {
+                                assert_ne!(result, Some((0, start_col + 3)));
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }

@@ -1137,6 +1137,29 @@ fn_a() {
         assert!(index.variables[3].is_function_local);
         assert_eq!(index.variables[3].enclosing_fn, Some(0));
     }
+
+    #[test]
+    fn test_parse_document_ignores_quoted_braces_after_function_header() {
+        let index =
+            parse_document("foo() ; echo '{not_a_body}'\nbar() ; echo '#' ; {\n  echo hi\n}\n");
+        let foo = index
+            .functions
+            .iter()
+            .find(|f| f.name == "foo")
+            .expect("expected foo");
+        assert_eq!(foo.full_range.start.line, 0);
+        assert_eq!(foo.full_range.end.line, 0);
+        assert_eq!(foo.full_range.end.character, 6);
+
+        let bar = index
+            .functions
+            .iter()
+            .find(|f| f.name == "bar")
+            .expect("expected bar");
+        assert_eq!(bar.full_range.start.line, 1);
+        assert_eq!(bar.full_range.end.line, 3);
+        assert_eq!(bar.full_range.end.character, 1);
+    }
 }
 
 #[cfg(kani)]
