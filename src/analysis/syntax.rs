@@ -2219,6 +2219,9 @@ mod kani_proofs {
         if bytes[i] == b'}' && i > stmt_start && !bytes[i - 1].is_ascii_whitespace() {
             assert!(!is_block);
         }
+        if bytes[i] == b'}' && i + 1 < len && bytes[i + 1].is_ascii_alphanumeric() {
+            assert!(!is_block);
+        }
 
         // 3. Full multi-token Zsh block-header patterns wider than Tier 1's 8-byte bound.
         if stmt_start == 0 && !prev_escaped {
@@ -2363,6 +2366,7 @@ mod kani_proofs {
                 if closed0.is_none() {
                     let was_single = state.in_single_quote;
                     let was_double = state.in_double_quote;
+                    let was_backtick = state.in_backtick;
                     let (safe1, closed1) = scan_brace_line(line1, 0, &mut state);
                     assert_eq!(safe1, 0);
                     assert!(state.param_brace_depth <= state.depth);
@@ -2389,6 +2393,10 @@ mod kani_proofs {
                     if was_double && !bytes_contains(line1.as_bytes(), b'"') {
                         assert_eq!(closed1, None);
                         assert!(state.in_double_quote);
+                    }
+                    if was_backtick && !bytes_contains(line1.as_bytes(), b'`') {
+                        assert_eq!(closed1, None);
+                        assert!(state.in_backtick);
                     }
 
                     if initial_depth == 0
@@ -2435,12 +2443,22 @@ mod kani_proofs {
                     if matches!(first, b'\'' | b'"' | b'`') && !bytes_contains(&b0[1..], first) {
                         assert_eq!(result, None);
                     }
+                    if b0.len() >= 2
+                        && first == b'$'
+                        && ((b0[1] == b'\'' && !bytes_contains(&b0[2..], b'\''))
+                            || (b0[1] == b'(' && !bytes_contains(&b0[2..], b')')))
+                    {
+                        assert_eq!(result, None);
+                    }
                     if b0.len() == 2 && first == b';' && b0[1] == b'a' && b1.first() == Some(&b'{')
                     {
                         assert_eq!(result, None);
                     }
                     if first == b'#' && b1.first() == Some(&b'{') {
                         assert_eq!(result, Some((1, 0)));
+                    }
+                    if first == b'#' && b1.len() >= 2 && b1[0] == b' ' && b1[1] == b'{' {
+                        assert_eq!(result, Some((1, 1)));
                     }
                 }
             });

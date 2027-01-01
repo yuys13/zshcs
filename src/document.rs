@@ -1603,6 +1603,15 @@ mod kani_proofs {
                             && bytes[off - 1] == b'\r'
                             && bytes[off] == b'\n')
                     );
+                    let mut line_at_off: u32 = 0;
+                    let mut k = 0;
+                    while k < off {
+                        if bytes[k] == b'\n' {
+                            line_at_off += 1;
+                        }
+                        k += 1;
+                    }
+                    assert_eq!(line_at_off, pos.line);
                 }
                 None => {
                     assert!(pos.line > newline_count);

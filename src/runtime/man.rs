@@ -1205,7 +1205,9 @@ mod kani_proofs {
     }
 
     fn any_man_char() -> char {
-        const ALPHABET: [char; 8] = ['\x08', '\t', '\r', '\x1b', '[', 'm', '_', 'a'];
+        // 8 distinct equivalence classes: backspace, tab, CR, ESC, '[', CSI parameter byte '3',
+        // '_', and printable/CSI-terminator 'a'.
+        const ALPHABET: [char; 8] = ['\x08', '\t', '\r', '\x1b', '[', '3', '_', 'a'];
         let idx: usize = kani::any();
         kani::assume(idx < ALPHABET.len());
         ALPHABET[idx]
@@ -1250,25 +1252,15 @@ mod kani_proofs {
             assert_eq!(final_len, exact_len);
         }
 
+        // Unconstrained `\x0c`, NBSP, and Unicode-dash normalization are covered by
+        // `kani_fast_resolve_overstrikes_and_strip_ansi_invariants`.
         let mut j = 0;
         while j < final_len {
             let c = out[j];
             if j > 0 {
                 assert!(!(out[j - 1] == '\x1b' && c == '['));
             }
-            assert!(!matches!(
-                c,
-                '\x08'
-                    | '\r'
-                    | '\x0c'
-                    | '\t'
-                    | '\u{00a0}'
-                    | '\u{2212}'
-                    | '\u{2010}'
-                    | '\u{2011}'
-                    | '\u{2012}'
-                    | '\u{2013}'
-            ));
+            assert!(!matches!(c, '\x08' | '\r' | '\t'));
             assert_ne!(c, SENTINEL);
             j += 1;
         }

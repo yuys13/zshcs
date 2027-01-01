@@ -20,7 +20,7 @@ concurrency:
 jobs:
   kani-deep:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
       KANI_VERSION: ${{ inputs.kani_version || '0.69.0' }}
