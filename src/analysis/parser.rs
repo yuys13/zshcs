@@ -1121,15 +1121,21 @@ fn_a() {
 
     #[test]
     fn test_parse_document_does_not_split_mid_word_braces() {
-        let index =
-            parse_document("local x=\\${a=b}\necho {y=1,z=2}; bar=3\nfoo(){local inner=4;}\n");
+        let index = parse_document(
+            "local x=\\${a=b}\nlocal y={p=1,q=2}\necho {r=1,s=2}; bar=3\nfoo(){local inner=4;}\nif ! {kept=5;}; then :; fi\nrepeat 2 {rep=6;}\nwhile (( 1 )) {wvar=7;}\nfor ((i=0;i<1;i++)) {fvar=8;}\ncase $x in a) {cvar=9;};; esac\n",
+        );
         let var_names: Vec<&str> = index.variables.iter().map(|v| v.name.as_str()).collect();
-        assert_eq!(var_names, vec!["x", "bar", "inner"]);
+        assert_eq!(
+            var_names,
+            vec![
+                "x", "y", "bar", "inner", "kept", "rep", "wvar", "i", "fvar", "cvar"
+            ]
+        );
 
         let fn_names: Vec<&str> = index.functions.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(fn_names, vec!["foo"]);
-        assert!(index.variables[2].is_function_local);
-        assert_eq!(index.variables[2].enclosing_fn, Some(0));
+        assert!(index.variables[3].is_function_local);
+        assert_eq!(index.variables[3].enclosing_fn, Some(0));
     }
 }
 
