@@ -1,0 +1,81 @@
+name: Kani Deep
+permissions:
+  contents: read
+on:
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      harness:
+        description: "Optional --harness filter (defaults to kani_deep_; empty runs all harnesses)"
+        type: string
+        default: "kani_deep_"
+      kani_version:
+        description: "Optional Kani version override (defaults to 0.69.0)"
+        type: string
+        default: "0.69.0"
+concurrency:
+  group: kani-deep-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  kani-deep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      KANI_VERSION: ${{ inputs.kani_version || '0.69.0' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate Kani version
+        run: |
+          if [[ ! "${KANI_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid KANI_VERSION: ${KANI_VERSION}" >&2
+            exit 1
+          fi
+      - name: Cache Kani installation
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.kani/cargo-root
+            ~/.kani/kani-${{ env.KANI_VERSION }}
+            ~/.kani/rustup
+          key: ${{ runner.os }}-kani-root-${{ env.KANI_VERSION }}
+      - name: Install and setup Kani
+        run: |
+          KANI_ROOT="$HOME/.kani/cargo-root"
+          KANI_BIN="$KANI_ROOT/bin/cargo-kani"
+          INSTALLED="$(cargo +stable install --root "$KANI_ROOT" --list)"
+          if [ ! -x "$KANI_BIN" ] || ! grep -Fqx "kani-verifier v${KANI_VERSION}:" <<< "$INSTALLED"; then
+            cargo +stable install --locked --force --root "$KANI_ROOT" kani-verifier --version "${KANI_VERSION}"
+          fi
+          if [ ! -x "$HOME/.kani/kani-${KANI_VERSION}/toolchain/bin/cargo" ]; then
+            rm -rf "$HOME/.kani/kani-${KANI_VERSION}"
+            RUSTUP_HOME="$HOME/.kani/rustup" "$KANI_BIN" setup
+          fi
+      - name: Cache Cargo Kani artifacts
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target/kani
+          key: ${{ runner.os }}-kani-${{ env.KANI_VERSION }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-kani-${{ env.KANI_VERSION }}-cargo-
+      - name: Run deep Kani proofs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_HARNESS: ${{ inputs.harness }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            HARNESS_FILTER="$INPUT_HARNESS"
+          else
+            HARNESS_FILTER="kani_deep_"
+          fi
+          ARGS=(--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 300s)
+          if [ -n "$HARNESS_FILTER" ]; then
+            ARGS+=(--harness="$HARNESS_FILTER")
+          fi
+          RUSTUP_HOME="$HOME/.kani/rustup" "$HOME/.kani/cargo-root/bin/cargo-kani" "${ARGS[@]}"

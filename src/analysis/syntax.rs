@@ -2184,4 +2184,284 @@ mod kani_proofs {
             assert!(!is_block);
         }
     }
+
+    #[kani::proof]
+    #[kani::unwind(15)]
+    fn kani_deep_is_command_block_brace_wider_bounds() {
+        let buf: [u8; 13] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let bytes = &buf[..len];
+
+        let stmt_start: usize = kani::any();
+        let i: usize = kani::any();
+        let prev_escaped: bool = kani::any();
+
+        let is_block = is_command_block_brace(bytes, stmt_start, i, prev_escaped);
+
+        // 1. Out-of-bounds or non-brace positions never split.
+        if i >= len || (bytes[i] != b'{' && bytes[i] != b'}') {
+            assert!(!is_block);
+            return;
+        }
+
+        // 2. Escaped predecessor or mid-word glued braces never split.
+        if i > stmt_start && prev_escaped {
+            assert!(!is_block);
+        }
+        if bytes[i] == b'{'
+            && i > stmt_start
+            && !bytes[i - 1].is_ascii_whitespace()
+            && bytes[i - 1] != b')'
+        {
+            assert!(!is_block);
+        }
+        if bytes[i] == b'}' && i > stmt_start && !bytes[i - 1].is_ascii_whitespace() {
+            assert!(!is_block);
+        }
+        if bytes[i] == b'}' && i + 1 < len && bytes[i + 1].is_ascii_alphanumeric() {
+            assert!(!is_block);
+        }
+
+        // 3. Full multi-token Zsh block-header patterns wider than Tier 1's 8-byte bound.
+        if stmt_start == 0 && !prev_escaped {
+            // `while ((1)){a` -> true
+            if len == 13
+                && i == 11
+                && bytes[0] == b'w'
+                && bytes[1] == b'h'
+                && bytes[2] == b'i'
+                && bytes[3] == b'l'
+                && bytes[4] == b'e'
+                && bytes[5] == b' '
+                && bytes[6] == b'('
+                && bytes[7] == b'('
+                && bytes[8] == b'1'
+                && bytes[9] == b')'
+                && bytes[10] == b')'
+                && bytes[11] == b'{'
+                && bytes[12] == b'a'
+            {
+                assert!(is_block);
+            }
+            // `for ((i)){a` -> true
+            if len == 11
+                && i == 9
+                && bytes[0] == b'f'
+                && bytes[1] == b'o'
+                && bytes[2] == b'r'
+                && bytes[3] == b' '
+                && bytes[4] == b'('
+                && bytes[5] == b'('
+                && bytes[6] == b'i'
+                && bytes[7] == b')'
+                && bytes[8] == b')'
+                && bytes[9] == b'{'
+                && bytes[10] == b'a'
+            {
+                assert!(is_block);
+            }
+            // `repeat 2 {a` -> true
+            if len == 11
+                && i == 9
+                && bytes[0] == b'r'
+                && bytes[1] == b'e'
+                && bytes[2] == b'p'
+                && bytes[3] == b'e'
+                && bytes[4] == b'a'
+                && bytes[5] == b't'
+                && bytes[6] == b' '
+                && bytes[7] == b'2'
+                && bytes[8] == b' '
+                && bytes[9] == b'{'
+                && bytes[10] == b'a'
+            {
+                assert!(is_block);
+            }
+            // `function f {}` -> true
+            if len == 13
+                && i == 11
+                && bytes[0] == b'f'
+                && bytes[1] == b'u'
+                && bytes[2] == b'n'
+                && bytes[3] == b'c'
+                && bytes[4] == b't'
+                && bytes[5] == b'i'
+                && bytes[6] == b'o'
+                && bytes[7] == b'n'
+                && bytes[8] == b' '
+                && bytes[9] == b'f'
+                && bytes[10] == b' '
+                && bytes[11] == b'{'
+                && bytes[12] == b'}'
+            {
+                assert!(is_block);
+            }
+            // `case x in ){a` -> true
+            if len == 13
+                && i == 11
+                && bytes[0] == b'c'
+                && bytes[1] == b'a'
+                && bytes[2] == b's'
+                && bytes[3] == b'e'
+                && bytes[4] == b' '
+                && bytes[5] == b'x'
+                && bytes[6] == b' '
+                && bytes[7] == b'i'
+                && bytes[8] == b'n'
+                && bytes[9] == b' '
+                && bytes[10] == b')'
+                && bytes[11] == b'{'
+                && bytes[12] == b'a'
+            {
+                assert!(is_block);
+            }
+            // `echo {a,b}` -> false
+            if len == 10
+                && i == 5
+                && bytes[0] == b'e'
+                && bytes[1] == b'c'
+                && bytes[2] == b'h'
+                && bytes[3] == b'o'
+                && bytes[4] == b' '
+                && bytes[5] == b'{'
+                && bytes[6] == b'a'
+                && bytes[7] == b','
+                && bytes[8] == b'b'
+                && bytes[9] == b'}'
+            {
+                assert!(!is_block);
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_deep_scan_brace_line_two_line_state_invariants() {
+        with_any_utf8::<5>(|line0| {
+            with_any_utf8::<5>(|line1| {
+                let start_col: usize = kani::any();
+                let initial_depth: usize = kani::any();
+                kani::assume(initial_depth <= 2);
+                let initial_param: usize = kani::any();
+                kani::assume(initial_param <= initial_depth);
+
+                let quote_mode: u8 = kani::any();
+                kani::assume(quote_mode <= 3);
+                let mut state = BraceScanState {
+                    depth: initial_depth,
+                    param_brace_depth: initial_param,
+                    in_single_quote: quote_mode == 1,
+                    in_double_quote: quote_mode == 2,
+                    in_backtick: quote_mode == 3,
+                };
+
+                let (_, closed0) = scan_brace_line(line0, start_col, &mut state);
+                assert!(state.param_brace_depth <= state.depth);
+                let q0_count = u8::from(state.in_single_quote)
+                    + u8::from(state.in_double_quote)
+                    + u8::from(state.in_backtick);
+                assert!(q0_count <= 1);
+
+                if closed0.is_none() {
+                    let was_single = state.in_single_quote;
+                    let was_double = state.in_double_quote;
+                    let was_backtick = state.in_backtick;
+                    let (safe1, closed1) = scan_brace_line(line1, 0, &mut state);
+                    assert_eq!(safe1, 0);
+                    assert!(state.param_brace_depth <= state.depth);
+                    let q1_count = u8::from(state.in_single_quote)
+                        + u8::from(state.in_double_quote)
+                        + u8::from(state.in_backtick);
+                    assert!(q1_count <= 1);
+
+                    if let Some(end_byte) = closed1 {
+                        assert!(end_byte >= 1 && end_byte <= line1.len());
+                        assert!(line1.is_char_boundary(end_byte));
+                        assert_eq!(line1.as_bytes()[end_byte - 1], b'}');
+                        assert_eq!(state.depth, 0);
+                        assert_eq!(state.param_brace_depth, 0);
+                        assert!(
+                            !state.in_single_quote && !state.in_double_quote && !state.in_backtick
+                        );
+                    }
+
+                    if was_single && !bytes_contains(line1.as_bytes(), b'\'') {
+                        assert_eq!(closed1, None);
+                        assert!(state.in_single_quote);
+                    }
+                    if was_double && !bytes_contains(line1.as_bytes(), b'"') {
+                        assert_eq!(closed1, None);
+                        assert!(state.in_double_quote);
+                    }
+                    if was_backtick && !bytes_contains(line1.as_bytes(), b'`') {
+                        assert_eq!(closed1, None);
+                        assert!(state.in_backtick);
+                    }
+
+                    if initial_depth == 0
+                        && quote_mode == 0
+                        && start_col == 0
+                        && line0.as_bytes().len() == 1
+                        && line0.as_bytes()[0] == b'{'
+                        && line1.as_bytes().len() == 1
+                        && line1.as_bytes()[0] == b'}'
+                    {
+                        assert_eq!(closed1, Some(1));
+                    }
+                }
+            });
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_deep_find_opening_brace_multiline_safety_and_invariants() {
+        with_any_utf8::<3>(|line0| {
+            with_any_utf8::<3>(|line1| {
+                let lines = [line0, line1];
+                let result = find_opening_brace(&lines, 0, 0);
+                let b0 = line0.as_bytes();
+                let b1 = line1.as_bytes();
+
+                if let Some((l, c)) = result {
+                    assert!(l < 2);
+                    let target = lines[l];
+                    assert!(c < target.len());
+                    assert!(target.is_char_boundary(c));
+                    assert_eq!(target.as_bytes()[c], b'{');
+                    if l == 1 {
+                        assert!(!bytes_contains(&b1[..c], b'{'));
+                    }
+                }
+
+                if b1.first() == Some(&b'a') {
+                    assert_ne!(result.map(|(l, _)| l), Some(1));
+                }
+
+                if let Some(&first) = b0.first() {
+                    if matches!(first, b'\'' | b'"' | b'`') && !bytes_contains(&b0[1..], first) {
+                        assert_eq!(result, None);
+                    }
+                    if b0.len() >= 2
+                        && first == b'$'
+                        && ((b0[1] == b'\'' && !bytes_contains(&b0[2..], b'\''))
+                            || (b0[1] == b'(' && !bytes_contains(&b0[2..], b')')))
+                    {
+                        assert_eq!(result, None);
+                    }
+                    if b0.len() == 2 && first == b';' && b0[1] == b'a' && b1.first() == Some(&b'{')
+                    {
+                        assert_eq!(result, None);
+                    }
+                    if first == b'#' && b1.first() == Some(&b'{') {
+                        assert_eq!(result, Some((1, 0)));
+                    }
+                    if first == b'#' && b1.len() >= 2 && b1[0] == b' ' && b1[1] == b'{' {
+                        assert_eq!(result, Some((1, 1)));
+                    }
+                }
+            });
+        });
+    }
 }

@@ -19,6 +19,7 @@ flowchart LR
 
     subgraph GitHubCI ["GitHub Actions (.github/workflows/)"]
         RUST_CI["ci.yml: Ubuntu (required) / macOS (optional) matrix + cargo-llvm-cov + Octocov (>=85%)"]
+        KANI_DEEP["kani-deep.yml: Kani Tier 2 deep proofs (weekly schedule + manual dispatch)"]
         KANI_FAST["kani-fast.yml: Kani Tier 1 fast proofs (ubuntu-latest, optional)"]
         NIX_CI["nix.yml: nix fmt, nix flake check, devShell & nix-build matrix (ubuntu-latest required)"]
         NIX_DIFF["nix-diff.yml: PR derivation diff comments"]
@@ -67,11 +68,12 @@ Criterion benchmarks (`cargo bench`) measure throughput and latency for:
 Pure, panic-sensitive indexing, boundary, and state-machine logic is verified with [Kani](https://model-checking.github.io/kani/) (CBMC-based Rust model checker):
 
 - **Placement & Isolation**: Proof harnesses live in `#[cfg(kani)] mod kani_proofs` at the end of target modules (`src/analysis/parser.rs`, `src/analysis/scope.rs`, `src/analysis/syntax.rs`, `src/analysis/workspace.rs`, `src/document.rs`, `src/lsp/completion.rs`, `src/lsp/diagnostics.rs`, `src/lsp/symbols.rs`, `src/runtime/daemon.rs`, `src/runtime/man.rs`), and shared symbolic input helpers live in `src/kani_utils.rs` (`#[cfg(kani)]` only), including `with_any_utf8` (a concrete-index RFC 3629 UTF-8 DFA that avoids `core::str::validations` CBMC symbolic-execution blowup). Keeping all proof code behind `#[cfg(kani)]` prevents impacting `cargo-llvm-cov` / `octocov` (`diff: 0%`), `cargo test`, or `nix build`.
-- **Naming Convention**: Tier 1 fast PR harnesses use the `kani_fast_` prefix so CI can select them with `--harness kani_fast_`.
+- **Naming Convention**: Tier 1 fast PR harnesses use the `kani_fast_` prefix so CI can select them with `--harness kani_fast_`. Tier 2 deeper harnesses (multi-line, wider-bound, or heavier state-space checks) use the `kani_deep_` prefix so scheduled/manual runs can select them with `--harness kani_deep_`.
 - **Local Execution**:
   ```bash
-  # Run a single targeted harness
-  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness <name>
+  # Run Tier 1 fast harnesses or Tier 2 deep harnesses
+  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness kani_fast_
+  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib -Z unstable-options --harness-timeout 300s --harness kani_deep_
   # Print a concrete counterexample as a unit test on failure
   RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness <name> \
     -Z concrete-playback --concrete-playback=print
@@ -102,6 +104,8 @@ When `nix` is installed and the hook is not already running inside `nix develop`
 - **`ci.yml` (Rust CI)**:
   - `build`: Matrix (`fail-fast: false`) across `ubuntu-latest` and `macos-latest` running `cargo fmt --check`, `cargo clippy --no-deps --all-targets -- -D warnings`, `cargo build --release`, and `cargo test --all-targets` (with `zsh` installed). `build (ubuntu-latest)` is required in the `default branches` ruleset; `build (macos-latest)` is optional.
   - `coverage`: Runs `cargo-llvm-cov` on `ubuntu-latest` and enforces coverage thresholds via `octocov` (`>= 85%`) (required).
+- **`kani-deep.yml` (Kani Deep)**:
+  - `kani-deep`: Runs Tier 2 deeper Kani proofs (`--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 300s --harness kani_deep_`) on `ubuntu-latest` (`timeout-minutes: 60`) with `RUSTUP_HOME="$HOME/.kani/rustup"`, pinned `KANI_VERSION` (`0.69.0`), and caches shared with `kani-fast.yml`. Triggered weekly (`0 3 * * 0` UTC) and via `workflow_dispatch` (with optional `harness` and `kani_version` inputs; empty `harness` runs all harnesses).
 - **`kani-fast.yml` (Kani Fast)**:
   - `kani-fast`: Runs Tier 1 Kani proofs (`--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 60s --harness kani_fast_`) on `ubuntu-latest` with `RUSTUP_HOME="$HOME/.kani/rustup"` and pinned `KANI_VERSION` (`0.69.0`). Triggered on `pull_request`, `push` to `main` (to seed shared caches), and `workflow_dispatch` (with optional `harness` and `kani_version` inputs). Uses an in-job `git diff` filter over `src/`, `Cargo.{toml,lock}`, `rust-toolchain.toml`, and `.github/workflows/kani-fast.yml` so docs-only PRs exit cleanly instead of hanging. Currently **optional** (advisory) until remaining Tier 1 PRs land and warm runs stay reliably under 3 minutes with zero flakiness and verified doc-only skips.
 - **`nix.yml` (Nix CI)**:

@@ -1203,4 +1203,68 @@ mod kani_proofs {
         // 3. Idempotence under post-overstrike CSI stripping.
         assert_eq!(strip_ansi_csi_in_place(&mut out[..final_len]), final_len);
     }
+
+    fn any_man_char() -> char {
+        // 8 distinct equivalence classes: backspace, tab, CR, ESC, '[', CSI parameter byte '3',
+        // '_', and printable/CSI-terminator 'a'.
+        const ALPHABET: [char; 8] = ['\x08', '\t', '\r', '\x1b', '[', '3', '_', 'a'];
+        let idx: usize = kani::any();
+        kani::assume(idx < ALPHABET.len());
+        ALPHABET[idx]
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn kani_deep_resolve_overstrikes_and_strip_ansi_tab_stops() {
+        let mut input = [
+            any_man_char(),
+            any_man_char(),
+            any_man_char(),
+            any_man_char(),
+            any_man_char(),
+            any_man_char(),
+        ];
+        let len: usize = kani::any();
+        kani::assume(len <= input.len());
+
+        const SENTINEL: char = '\u{E000}';
+        let mut out = [SENTINEL; 10];
+        let out_cap: usize = kani::any();
+        kani::assume(out_cap <= out.len());
+
+        let pre_len = strip_ansi_csi_in_place(&mut input[..len]);
+        let stripped = &input[..pre_len];
+        let mut has_esc_in_stripped = false;
+        let mut i = 0;
+        while i < stripped.len() {
+            if stripped[i] == '\x1b' {
+                has_esc_in_stripped = true;
+            }
+            i += 1;
+        }
+
+        let exact_len = resolved_overstrike_len(stripped);
+        let final_len = resolve_overstrikes_and_strip_ansi(stripped, &mut out[..out_cap]);
+
+        assert!(final_len <= out_cap);
+        assert!(final_len <= exact_len);
+        if !has_esc_in_stripped && exact_len <= out_cap {
+            assert_eq!(final_len, exact_len);
+        }
+
+        // Unconstrained `\x0c`, NBSP, and Unicode-dash normalization are covered by
+        // `kani_fast_resolve_overstrikes_and_strip_ansi_invariants`.
+        let mut j = 0;
+        while j < final_len {
+            let c = out[j];
+            if j > 0 {
+                assert!(!(out[j - 1] == '\x1b' && c == '['));
+            }
+            assert!(!matches!(c, '\x08' | '\r' | '\t'));
+            assert_ne!(c, SENTINEL);
+            j += 1;
+        }
+
+        assert_eq!(strip_ansi_csi_in_place(&mut out[..final_len]), final_len);
+    }
 }
