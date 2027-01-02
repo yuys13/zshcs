@@ -200,27 +200,13 @@ pub fn skip_flags(input: &str) -> &str {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LineContQuote {
+enum ShellQuoteMode {
     None,
     Single,
     AnsiC,
     Double,
-}
-
-#[inline]
-fn find_closing_backtick(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    Backtick,
+    DoubleBacktick,
 }
 
 /// Checks whether a single line (with optional trailing `\r`) ends with an unescaped
@@ -228,10 +214,11 @@ fn find_closing_backtick(bytes: &[u8], start: usize) -> Option<usize> {
 /// ANSI-C `$'...'` strings.
 ///
 /// Tracks single quotes, ANSI-C `$'...'` quotes, double quotes, backticks (including
-/// unclosed backticks and double-quoted backticks), `${...}` parameter expansions with
-/// nested braces, nested `$(...)` / `"$(...)"` / `$( (...) )` command substitutions
-/// (up to 16 frames, reusing `push_cmd_sub_frame`), backslash escapes, and
-/// `is_comment_preceding_delim`-guarded `#` comment starts.
+/// double-quoted backticks; Zsh strips `\<newline>` during stage-1 backtick lexing
+/// before parsing inner `#` comments, while even `\\` does not continue), `${...}`
+/// parameter expansions with nested braces, nested `$(...)` / `"$(...)"` / `$( (...) )`
+/// command substitutions (up to 16 frames, reusing `push_cmd_sub_frame`), backslash
+/// escapes, and `is_comment_preceding_delim`-guarded `#` comment starts.
 ///
 /// Known limitations: `extended_glob` qualifiers (`(#qN)`), argument-position `{#...`,
 /// comments inside unquoted `${...$(... # \)}`, unmatched `)` in `case` patterns inside
@@ -246,7 +233,7 @@ pub fn ends_with_line_continuation(line: &str) -> bool {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = 0;
-    let mut quote = LineContQuote::None;
+    let mut quote = ShellQuoteMode::None;
     let mut param_brace_depth: usize = 0;
     let mut cmd_sub_depth: u8 = 0;
     let mut restore_double_stack: u16 = 0;
@@ -256,38 +243,29 @@ pub fn ends_with_line_continuation(line: &str) -> bool {
     while i < len {
         let b = bytes[i];
 
-        if b == b'\\' && quote != LineContQuote::Single {
+        if b == b'\\' && quote != ShellQuoteMode::Single {
             if i + 1 < len {
                 can_start_comment = false;
                 i += 2;
                 continue;
             }
-            return quote != LineContQuote::AnsiC;
+            return quote != ShellQuoteMode::AnsiC;
         }
 
         match quote {
-            LineContQuote::Single | LineContQuote::AnsiC => {
+            ShellQuoteMode::Single | ShellQuoteMode::AnsiC => {
                 if b == b'\'' {
-                    quote = LineContQuote::None;
+                    quote = ShellQuoteMode::None;
                     can_start_comment = false;
                 }
             }
-            LineContQuote::Double => match b {
+            ShellQuoteMode::Double => match b {
                 b'"' => {
-                    quote = LineContQuote::None;
+                    quote = ShellQuoteMode::None;
                     can_start_comment = false;
                 }
                 b'`' => {
-                    if let Some(close_idx) = find_closing_backtick(bytes, i + 1) {
-                        i = close_idx + 1;
-                        continue;
-                    }
-                    quote = LineContQuote::None;
-                    param_brace_depth = 0;
-                    cmd_sub_depth = 0;
-                    restore_double_stack = 0;
-                    paren_frame_stack = 0;
-                    can_start_comment = true;
+                    quote = ShellQuoteMode::DoubleBacktick;
                 }
                 b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
                     if !push_cmd_sub_frame(
@@ -299,36 +277,39 @@ pub fn ends_with_line_continuation(line: &str) -> bool {
                     ) {
                         return false;
                     }
-                    quote = LineContQuote::None;
+                    quote = ShellQuoteMode::None;
                     can_start_comment = true;
                     i += 2;
                     continue;
                 }
                 _ => {}
             },
-            LineContQuote::None => match b {
+            ShellQuoteMode::Backtick => {
+                if b == b'`' {
+                    quote = ShellQuoteMode::None;
+                    can_start_comment = false;
+                }
+            }
+            ShellQuoteMode::DoubleBacktick => {
+                if b == b'`' {
+                    quote = ShellQuoteMode::Double;
+                }
+            }
+            ShellQuoteMode::None => match b {
                 b'\'' => {
-                    quote = LineContQuote::Single;
+                    quote = ShellQuoteMode::Single;
                     can_start_comment = false;
                 }
                 b'"' => {
-                    quote = LineContQuote::Double;
+                    quote = ShellQuoteMode::Double;
                     can_start_comment = false;
                 }
                 b'`' => {
-                    if let Some(close_idx) = find_closing_backtick(bytes, i + 1) {
-                        can_start_comment = false;
-                        i = close_idx + 1;
-                        continue;
-                    }
-                    param_brace_depth = 0;
-                    cmd_sub_depth = 0;
-                    restore_double_stack = 0;
-                    paren_frame_stack = 0;
-                    can_start_comment = true;
+                    quote = ShellQuoteMode::Backtick;
+                    can_start_comment = false;
                 }
                 b'$' if i + 1 < len && bytes[i + 1] == b'\'' => {
-                    quote = LineContQuote::AnsiC;
+                    quote = ShellQuoteMode::AnsiC;
                     can_start_comment = false;
                     i += 2;
                     continue;
@@ -372,7 +353,7 @@ pub fn ends_with_line_continuation(line: &str) -> bool {
                     paren_frame_stack >>= 1;
                     cmd_sub_depth -= 1;
                     if was_double {
-                        quote = LineContQuote::Double;
+                        quote = ShellQuoteMode::Double;
                     }
                     can_start_comment = was_paren;
                 }
@@ -1011,16 +992,6 @@ pub fn find_matching_closing_brace(
     (last_line_idx, end_u16)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpeningBraceQuoteMode {
-    None,
-    Single,
-    AnsiC,
-    Double,
-    Backtick,
-    DoubleBacktick,
-}
-
 const MAX_CMD_SUB_DEPTH: u8 = u16::BITS as u8;
 
 #[inline]
@@ -1075,7 +1046,7 @@ pub fn find_opening_brace(
             0
         };
 
-        let mut quote = OpeningBraceQuoteMode::None;
+        let mut quote = ShellQuoteMode::None;
         let mut cmd_sub_depth: u8 = 0;
         let mut restore_double_stack: u16 = 0;
         let mut paren_frame_stack: u16 = 0;
@@ -1088,8 +1059,8 @@ pub fn find_opening_brace(
         while i < len {
             let b = bytes[i];
 
-            if b == b'\\' && quote != OpeningBraceQuoteMode::Single && i + 1 < len {
-                if quote == OpeningBraceQuoteMode::None && cmd_sub_depth == 0 && seen_semi {
+            if b == b'\\' && quote != ShellQuoteMode::Single && i + 1 < len {
+                if quote == ShellQuoteMode::None && cmd_sub_depth == 0 && seen_semi {
                     seen_token_after_semi = true;
                 }
                 can_start_comment = false;
@@ -1098,19 +1069,19 @@ pub fn find_opening_brace(
             }
 
             match quote {
-                OpeningBraceQuoteMode::Single | OpeningBraceQuoteMode::AnsiC => {
+                ShellQuoteMode::Single | ShellQuoteMode::AnsiC => {
                     if b == b'\'' {
-                        quote = OpeningBraceQuoteMode::None;
+                        quote = ShellQuoteMode::None;
                         can_start_comment = false;
                     }
                 }
-                OpeningBraceQuoteMode::Double => match b {
+                ShellQuoteMode::Double => match b {
                     b'"' => {
-                        quote = OpeningBraceQuoteMode::None;
+                        quote = ShellQuoteMode::None;
                         can_start_comment = false;
                     }
                     b'`' => {
-                        quote = OpeningBraceQuoteMode::DoubleBacktick;
+                        quote = ShellQuoteMode::DoubleBacktick;
                     }
                     b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
                         if !push_cmd_sub_frame(
@@ -1122,51 +1093,51 @@ pub fn find_opening_brace(
                         ) {
                             return None;
                         }
-                        quote = OpeningBraceQuoteMode::None;
+                        quote = ShellQuoteMode::None;
                         can_start_comment = true;
                         i += 2;
                         continue;
                     }
                     _ => {}
                 },
-                OpeningBraceQuoteMode::Backtick => {
+                ShellQuoteMode::Backtick => {
                     if b == b'`' {
-                        quote = OpeningBraceQuoteMode::None;
+                        quote = ShellQuoteMode::None;
                         can_start_comment = false;
                     }
                 }
-                OpeningBraceQuoteMode::DoubleBacktick => {
+                ShellQuoteMode::DoubleBacktick => {
                     if b == b'`' {
-                        quote = OpeningBraceQuoteMode::Double;
+                        quote = ShellQuoteMode::Double;
                     }
                 }
-                OpeningBraceQuoteMode::None => match b {
+                ShellQuoteMode::None => match b {
                     b'\'' => {
                         if cmd_sub_depth == 0 && seen_semi {
                             seen_token_after_semi = true;
                         }
-                        quote = OpeningBraceQuoteMode::Single;
+                        quote = ShellQuoteMode::Single;
                         can_start_comment = false;
                     }
                     b'"' => {
                         if cmd_sub_depth == 0 && seen_semi {
                             seen_token_after_semi = true;
                         }
-                        quote = OpeningBraceQuoteMode::Double;
+                        quote = ShellQuoteMode::Double;
                         can_start_comment = false;
                     }
                     b'`' => {
                         if cmd_sub_depth == 0 && seen_semi {
                             seen_token_after_semi = true;
                         }
-                        quote = OpeningBraceQuoteMode::Backtick;
+                        quote = ShellQuoteMode::Backtick;
                         can_start_comment = false;
                     }
                     b'$' if i + 1 < len && bytes[i + 1] == b'\'' => {
                         if cmd_sub_depth == 0 && seen_semi {
                             seen_token_after_semi = true;
                         }
-                        quote = OpeningBraceQuoteMode::AnsiC;
+                        quote = ShellQuoteMode::AnsiC;
                         can_start_comment = false;
                         i += 2;
                         continue;
@@ -1207,7 +1178,7 @@ pub fn find_opening_brace(
                         paren_frame_stack >>= 1;
                         cmd_sub_depth -= 1;
                         if was_double {
-                            quote = OpeningBraceQuoteMode::Double;
+                            quote = ShellQuoteMode::Double;
                         }
                         can_start_comment = was_paren;
                     }
@@ -1237,7 +1208,7 @@ pub fn find_opening_brace(
 
         // An unclosed quote, unclosed `$(...)`, or command token after `;` on this line
         // cannot precede a valid function opening `{` on later lines.
-        if quote != OpeningBraceQuoteMode::None || cmd_sub_depth > 0 || seen_token_after_semi {
+        if quote != ShellQuoteMode::None || cmd_sub_depth > 0 || seen_token_after_semi {
             break;
         }
     }
@@ -1954,15 +1925,21 @@ mod tests {
             // Closed backticks and `}` do not start a comment before `#`.
             ("echo `echo hi`# comment \\", true),
             ("echo }# comment \\", true),
-            // Unclosed backtick inner `#` comments terminate continuation.
-            ("echo `echo hi # comment \\", false),
+            // Zsh strips `\<newline>` during stage-1 backtick lexing before parsing
+            // inner `#` comments; even backslashes (`\\`) do not continue.
+            ("echo `echo hi # comment \\", true),
+            ("echo `echo hi # comment \\\\", false),
             ("echo `echo hi # comment` \\", true),
             ("echo \"`echo hi # comment`\" \\", true),
             ("echo \"`echo hi # comment`\" # real \\", false),
-            ("echo \"`echo hi # comment \\", false),
+            ("echo \"`echo hi # comment \\", true),
+            ("echo \"`echo hi # comment \\\\", false),
             ("echo \"`echo hi \\", true),
+            ("echo \"`echo \"hi\" \\", true),
             ("echo `echo '# not comment' \\", true),
-            (r"echo `echo \`echo a\` # comment \", false),
+            ("echo `echo 'hi \\", true),
+            (r"echo `echo \`echo a\` # comment \", true),
+            (r"echo `echo a\\`# comment \", true),
             // ANSI-C `$'...'` quotes respect backslash escapes.
             (r"echo $'a\'' \", true),
             (r"echo $'a\' # not comment' \", true),
@@ -2072,16 +2049,19 @@ mod kani_proofs {
         with_any_utf8::<8>(|line| {
             let has_cont = ends_with_line_continuation(line);
             let trimmed = line.strip_suffix('\r').unwrap_or(line);
+            let bytes = line.as_bytes();
+            let len = bytes.len();
             if has_cont {
                 assert!(trimmed.ends_with('\\'));
                 assert!(trimmed.is_char_boundary(trimmed.len() - 1));
+                assert!(!line.starts_with('#'));
+                if !bytes.is_empty() && bytes[0] == b'\'' {
+                    assert!(bytes_contains(&bytes[1..], b'\''));
+                }
+                if len >= 2 && bytes[0] == b'$' && bytes[1] == b'\'' {
+                    assert!(bytes_contains(&bytes[2..], b'\''));
+                }
             }
-            if line.starts_with('#') {
-                assert!(!has_cont);
-            }
-
-            let bytes = line.as_bytes();
-            let len = bytes.len();
 
             if len == 1 && bytes[0] == b'\\' {
                 assert!(has_cont);
@@ -2143,23 +2123,20 @@ mod kani_proofs {
                 assert!(has_cont);
             }
 
-            // Unclosed backtick inner `#`, unclosed single quote, and unclosed ANSI-C quote
-            // suppress line continuation.
-            if len >= 2
-                && bytes[0] == b'`'
-                && bytes[1] == b'#'
-                && !bytes_contains(&bytes[1..], b'`')
-            {
-                assert!(!has_cont);
+            // Zsh stage-1 backtick lexing strips `\<newline>` before inner `#` comments,
+            // while even backslashes (`\\`) do not continue.
+            if len == 3 && bytes[0] == b'`' && bytes[1] == b'#' && bytes[2] == b'\\' {
+                assert!(has_cont);
             }
-            if !bytes.is_empty() && bytes[0] == b'\'' && !bytes_contains(&bytes[1..], b'\'') {
-                assert!(!has_cont);
-            }
-            if len >= 2
-                && bytes[0] == b'$'
-                && bytes[1] == b'\''
-                && !bytes_contains(&bytes[2..], b'\'')
+            if len == 4
+                && bytes[0] == b'"'
+                && bytes[1] == b'`'
+                && bytes[2] == b'#'
+                && bytes[3] == b'\\'
             {
+                assert!(has_cont);
+            }
+            if len == 3 && bytes[0] == b'`' && bytes[1] == b'\\' && bytes[2] == b'\\' {
                 assert!(!has_cont);
             }
 

@@ -776,8 +776,20 @@ mod tests {
         Some("echo `echo hi`# comment next")
     )]
     #[case("echo }# comment \\\nnext", 1, 4, Some("echo }# comment next"))]
-    #[case("echo `echo hi # comment \\\nnext", 1, 4, Some("next"))]
-    #[case("echo \"`echo hi # comment \\\nnext", 1, 4, Some("next"))]
+    #[case(
+        "echo `echo hi # comment \\\nnext",
+        1,
+        4,
+        Some("echo `echo hi # comment next")
+    )]
+    #[case("echo `echo hi # comment \\\\\nnext", 1, 4, Some("next"))]
+    #[case(
+        "echo \"`echo hi # comment \\\nnext",
+        1,
+        4,
+        Some("echo \"`echo hi # comment next")
+    )]
+    #[case("echo \"`echo hi # comment \\\\\nnext", 1, 4, Some("next"))]
     #[case("echo $'a\\'' \\\nnext", 1, 4, Some("echo $'a\\'' next"))]
     #[case("echo $'unclosed \\\nnext", 1, 4, Some("next"))]
     #[case(
