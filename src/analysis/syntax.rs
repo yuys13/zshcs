@@ -1693,7 +1693,7 @@ mod tests {
     fn test_is_var_ident_char_accepts_alphanumeric_and_rejects_non_ascii_symbols() {
         for ch in [
             'a', 'Z', '0', '_', '変', '数', 'α', 'é', '１', 'ａ', 'ー', '々', '〆', 'ヵ', 'ヶ',
-            '٠', 'Ⅲ',
+            '٠', 'Ⅲ', '𠮷', '𐐷',
         ] {
             assert!(
                 is_var_ident_char(ch),
@@ -1704,7 +1704,7 @@ mod tests {
 
         for ch in [
             '-', '$', '=', ' ', '\n', '\0', '😊', '✅', '。', '、', '！', '「', '」', '・', '　',
-            '＋', '＝', '\u{0301}', '\u{009B}', '\u{200D}',
+            '＋', '＝', '＿', '\u{0301}', '\u{009B}', '\u{200D}',
         ] {
             assert!(
                 !is_var_ident_char(ch),

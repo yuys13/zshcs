@@ -624,6 +624,13 @@ echo "$VAR"
         } else {
             panic!("Expected Scalar response for emoji function");
         }
+
+        // Invalid emoji variable assignment must not resolve as a variable definition
+        let invalid_var_text = "🎉_emoji_var=\"bad\"\necho $🎉_emoji_var/test\n";
+        assert_eq!(
+            find_definition(invalid_var_text, &uri, Position::new(1, 8)),
+            None
+        );
     }
 
     #[test]

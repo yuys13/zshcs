@@ -668,7 +668,11 @@ AFTER=4
 
     #[test]
     fn test_extract_cursor_target_stops_before_non_ascii_punctuation_and_emoji() {
-        let text = "local val=1 next=2 変数=3\necho \"$val、$next。$val😊 $変数、\"\n";
+        let text = concat!(
+            "local val=1 next=2 変数=3\n",
+            "echo \"$val、$next。$val😊 $変数、\"\n",
+            "echo \"${#😊} ${#、} ${#変数}\"\n",
+        );
         let index = parse_document(text);
 
         assert_eq!(
@@ -697,6 +701,21 @@ AFTER=4
             Some(CursorTarget::VariableRef {
                 name: "変数".to_string(),
                 range: Range::new(Position::new(1, 24), Position::new(1, 27)),
+            })
+        );
+        assert!(!matches!(
+            extract_cursor_target(text, &index, Position::new(2, 9)),
+            Some(CursorTarget::VariableRef { .. })
+        ));
+        assert!(!matches!(
+            extract_cursor_target(text, &index, Position::new(2, 16)),
+            Some(CursorTarget::VariableRef { .. })
+        ));
+        assert_eq!(
+            extract_cursor_target(text, &index, Position::new(2, 22)),
+            Some(CursorTarget::VariableRef {
+                name: "変数".to_string(),
+                range: Range::new(Position::new(2, 19), Position::new(2, 25)),
             })
         );
     }
