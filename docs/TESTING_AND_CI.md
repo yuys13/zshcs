@@ -72,8 +72,8 @@ Pure, panic-sensitive indexing, boundary, and state-machine logic is verified wi
 - **Local Execution**:
   ```bash
   # Run Tier 1 fast harnesses or Tier 2 deep harnesses
-  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness kani_fast_
-  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib -Z unstable-options --harness-timeout 300s --harness kani_deep_
+  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --output-format=terse --harness kani_fast_
+  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --output-format=terse -Z unstable-options --harness-timeout 300s --harness kani_deep_
   # Print a concrete counterexample as a unit test on failure
   RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness <name> \
     -Z concrete-playback --concrete-playback=print
@@ -96,6 +96,8 @@ When `nix` is installed and the hook is not already running inside `nix develop`
 2. **Linting**: `cargo clippy -q --no-deps --all-targets -- -D warnings`
 3. **Build**: `cargo build -q`
 4. **Tests**: `cargo test -q --all-targets`
+
+By default, each step buffers its output and prints it only on failure. Set `ZSHCS_HOOK_VERBOSE=1` to stream step output live.
 
 ---
 

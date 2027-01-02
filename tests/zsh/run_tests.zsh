@@ -188,7 +188,7 @@ test_capture_script_e2e() {
 # Test 7: Capture Script Invalid Message Error Handling
 # ------------------------------------------------------------------------------
 test_capture_script_invalid_message() {
-    local capture_cache="$TEST_TMPDIR/invalid_msg_cache"
+    local capture_cache="$TEST_TMPDIR/cache"
     mkdir -p "$capture_cache"
 
     local err_output
@@ -209,7 +209,7 @@ test_capture_script_invalid_message() {
 # Test 8: Sequential Multiple Queries Over Single Pty Session
 # ------------------------------------------------------------------------------
 test_capture_script_sequential_queries() {
-    local capture_cache="$TEST_TMPDIR/seq_cache"
+    local capture_cache="$TEST_TMPDIR/cache"
     mkdir -p "$capture_cache"
 
     local result
@@ -292,7 +292,7 @@ test_compadd_hook_delegation() {
 # Test 10: Directory Sync with Spaces and Quotes
 # ------------------------------------------------------------------------------
 test_chdir_with_spaces_and_quotes() {
-    local capture_cache="$TEST_TMPDIR/spaces_cache"
+    local capture_cache="$TEST_TMPDIR/cache"
     mkdir -p "$capture_cache"
 
     local special_dir="$TEST_TMPDIR/special dir with spaces and 'quotes'"
@@ -396,10 +396,18 @@ test_capture_script_missing_rc_empty_input_and_eof() {
     [[ "$err_out" == *"rcfile not found"* ]] || { print -u2 "Expected rcfile not found error, got: $err_out"; return 1; }
 
     # 2. Empty input: returns EOC and EOF on stdin exits cleanly (0)
-    local eof_cache="$TEST_TMPDIR/eof_cache"
+    local eof_cache="$TEST_TMPDIR/cache"
     mkdir -p "$eof_cache"
+    local tiny_bin="$TEST_TMPDIR/tiny_bin"
+    mkdir -p "$tiny_bin"
+    local cmd cmd_bin
+    for cmd in zsh mv mkdir; do
+        cmd_bin=$(whence -p "$cmd") || { print -u2 "Required command not found in PATH: $cmd"; return 1; }
+        [[ "$cmd_bin" == /* ]] || { print -u2 "Expected absolute path for $cmd, got: $cmd_bin"; return 1; }
+        ln -sf "$cmd_bin" "$tiny_bin/$cmd"
+    done
     local out_eof
-    out_eof=$(ZSHCS_CACHE_DIR="$eof_cache" zsh --no-rcs "$CAPTURE_SCRIPT" <<< "input:") || {
+    out_eof=$(PATH="$tiny_bin" ZSHCS_CACHE_DIR="$eof_cache" zsh --no-rcs "$CAPTURE_SCRIPT" <<< "input:") || {
         print -u2 "Expected clean exit 0 on EOF after empty input:"
         return 1
     }

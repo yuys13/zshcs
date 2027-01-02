@@ -20,25 +20,71 @@ if [[ -z "${IN_NIX_SHELL:-}" && -z "${__ZSHCS_HOOK_REEXEC:-}" ]] && command -v n
     exec nix develop -c "$0" "$@"
 fi
 
+CURRENT_LOG_FILE=""
+CURRENT_STEP_LABEL=""
+cleanup_log() {
+    if [[ -n "${CURRENT_LOG_FILE:-}" ]]; then
+        rm -f "$CURRENT_LOG_FILE"
+        CURRENT_LOG_FILE=""
+    fi
+}
+handle_interrupt() {
+    local rc="$1"
+    cleanup_log
+    if [[ -n "${CURRENT_STEP_LABEL:-}" ]]; then
+        echo "INTERRUPTED"
+        CURRENT_STEP_LABEL=""
+    fi
+    exit "$rc"
+}
+trap cleanup_log EXIT
+trap 'handle_interrupt 129' HUP
+trap 'handle_interrupt 130' INT
+trap 'handle_interrupt 143' TERM
+
+run_step() {
+    local label="$1"
+    shift
+    if [[ "${ZSHCS_HOOK_VERBOSE:-0}" == "1" ]]; then
+        echo "$label..."
+        "$@"
+        return
+    fi
+
+    local log_file
+    log_file="$(mktemp "${TMPDIR:-/tmp}/zshcs_pre_commit.XXXXXX")"
+    CURRENT_LOG_FILE="$log_file"
+    CURRENT_STEP_LABEL="$label"
+    printf "%s... " "$label"
+    if "$@" >"$log_file" 2>&1; then
+        CURRENT_STEP_LABEL=""
+        cleanup_log
+        echo "ok"
+    else
+        local rc=$?
+        CURRENT_STEP_LABEL=""
+        echo "FAILED"
+        cat "$log_file" >&2
+        cleanup_log
+        return "$rc"
+    fi
+}
+
 echo "=== Running zshcs pre-commit checks ==="
 if [[ -n "${IN_NIX_SHELL:-}" ]]; then
     echo "(Running inside Nix devShell environment)"
 fi
 
-echo "[1/4] Checking formatting..."
 if command -v nix >/dev/null 2>&1; then
-    nix fmt -- --fail-on-change
+    run_step "[1/4] Checking formatting" nix fmt -- --fail-on-change
 else
-    cargo fmt --check
+    run_step "[1/4] Checking formatting" cargo fmt --check
 fi
 
-echo "[2/4] Running Clippy linter (cargo clippy)..."
-cargo clippy -q --no-deps --all-targets -- -D warnings
+run_step "[2/4] Running Clippy linter (cargo clippy)" cargo clippy -q --no-deps --all-targets -- -D warnings
 
-echo "[3/4] Building project (cargo build)..."
-cargo build -q
+run_step "[3/4] Building project (cargo build)" cargo build -q
 
-echo "[4/4] Running test suite (cargo test --all-targets)..."
-cargo test -q --all-targets
+run_step "[4/4] Running test suite (cargo test --all-targets)" cargo test -q --all-targets
 
 echo "=== All pre-commit checks passed successfully! ==="
