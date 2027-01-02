@@ -38,15 +38,24 @@ Development (TDD) as described by Kent Beck. This involves the following cycle:
 To conserve LLM context window and prevent redundant execution:
 
 - **Targeted Testing**: Always run specific tests instead of full test suites
-  during development (e.g., `cargo test <test_name>`, `cargo test --lib -- <module>`).
+  during development, specifying the target (`--lib` or `--test <bin>`, e.g.,
+  `cargo test -q --lib <test_name>`, `cargo test -q --lib -- <module>`) to avoid
+  empty `running 0 tests` blocks from unrelated targets.
   Avoid running `cargo test --all-targets` for iterative development.
-- **Quiet Mode**: Use quiet flags (e.g., `cargo test -q <test_name>`) to suppress
-  lengthy output lists that consume context.
+- **Quiet Mode**: Use quiet flags (e.g., `cargo test -q --lib <test_name>`) to
+  suppress lengthy output lists that consume context.
 - **Quiet Non-TTY CLI Polling**: Avoid raw `gh pr checks --watch` / `gh run watch`
-  stdout dumps in non-TTY shells; silence the watch loop and emit a single compact
-  TSV summary (e.g., `(gh pr checks <PR> --watch -i 30 >/dev/null 2>&1; rc=$?; gh pr checks <PR> --json name,bucket,state,link --jq '.[] | if .bucket == "fail" or .bucket == "cancel" then "\(.bucket)\t\(.name)\t\(.state)\t\(.link)" else "\(.bucket)\t\(.name)\t\(.state)" end'; exit $rc)`).
-  Filter `gh pr view --comments` (`--json comments --jq '.comments[-2:][]'`) and
-  `gh run view --log` (`--log-failed | tail -n 80`).
+  stdout dumps in non-TTY shells; silence the watch loop with `--required --fail-fast`
+  (so optional queued runners such as `macos-latest` do not stall polling) and emit
+  a single compact TSV summary (e.g., `(gh pr checks <PR> --required --fail-fast --watch -i 30 >/dev/null 2>&1; rc=$?; gh pr checks <PR> --json name,bucket,state,link --jq '.[] | if .bucket == "fail" or .bucket == "cancel" then "\(.bucket)\t\(.name)\t\(.state)\t\(.link)" else "\(.bucket)\t\(.name)\t\(.state)" end'; exit $rc)`).
+  Filter `gh pr view --comments` (`--json comments --jq '.comments[-2:][]'`, or for
+  bot reports such as `octocov`: `map(select(.body | contains("octocov"))) | last.body`)
+  and `gh run view --log` (`--log-failed | tail -n 80`).
+- **Compact Shell Probes & Narrow File Reads**: When probing shell behavior (e.g.,
+  `zsh -f -c`), suppress stdout from commands that dump the environment (such as
+  bare `local`/`typeset`) and print only the target variable or exit code. For
+  large files (`src/analysis/parser.rs`, `src/analysis/syntax.rs`), locate lines
+  with `rg -n` before calling `view_file` on a narrow line range.
 
 ### Kani Formal Verification Guidelines
 
@@ -65,7 +74,7 @@ To conserve LLM context window and prevent redundant execution:
 - `bin/`: Embedded Zsh completion engine scripts (`capture.zsh`, `zptyrc.zsh`).
 - `tests/`, `benches/`: Rust integration/stress/Zsh-harness test suites and Criterion benchmarks.
 - `docs/`: Architecture, completion engine, LSP feature, and testing/CI documentation.
-- `Cargo.toml`, `flake.nix`, `.github/`, `.githooks/`: Rust manifest, Nix flake, CI workflows, and Git hooks.
+- `Cargo.toml`, `flake.nix`, `.github/`, `.githooks/`, `.agents/`: Rust manifest, Nix flake, CI workflows, Git hooks, and workspace agent skills.
 
 ## Pre-commit Checks
 
@@ -86,7 +95,9 @@ git config core.hooksPath .githooks
 Once configured, simply run `git commit`. The hook will automatically execute the
 full verification suite before accepting the commit. Do NOT manually run the full
 check suite prior to `git commit`, as the hook guarantees verification and running
-it beforehand duplicates work and wastes quota.
+it beforehand duplicates work and wastes quota. Running `cargo fmt` immediately
+before `git add && git commit` is encouraged because it is near-instant and avoids
+re-running the hook after formatting failures.
 
 ## Commit Messages
 
