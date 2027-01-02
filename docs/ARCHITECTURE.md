@@ -123,7 +123,7 @@ Isolates all subprocess management, timeouts, and process-level caching:
 
 - **Atomic Incremental Sync**: `apply_changes` validates version monotonicity (`DocumentError::OutdatedVersion`) and all edit ranges (`DocumentError::InvalidRange`) before mutating buffer text; any invalid edit leaves the state untouched.
 - **UTF-16 / UTF-8 Mapping**: `position_to_byte_offset` translates LSP 0-based UTF-16 coordinates to Rust UTF-8 byte offsets safely across CJK characters, surrogate pairs, emoji sequences, and mixed LF/CRLF line endings.
-- **Multiline Continuation**: `get_line_prefix` joins preceding backslash-continued lines (`\`) up to the cursor while ignoring continuations inside comments, single quotes, or escaped backslashes.
+- **Multiline Continuation**: `get_line_prefix` joins preceding backslash-continued lines (`\`) up to the cursor via `analysis::syntax::ends_with_line_continuation`, ignoring continuations inside comments, single/ANSI-C quotes, or escaped backslashes.
 - **Lazy `DocumentIndex` Cache**: Each `DocumentState` holds an `Arc<OnceLock<Arc<DocumentIndex>>>` (`DocumentState::index`, `DocumentManager::get_index`). Successful edits reset the cache slot for the new version; failed edits preserve the existing cache.
 
 ### 3.3 Configuration (`src/config.rs`)
