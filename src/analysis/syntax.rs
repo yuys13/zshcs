@@ -189,14 +189,39 @@ pub fn is_word_char(c: char) -> bool {
 
 /// Skips flags (e.g. `-T`, `-u`, `+x`) in a string and returns the remaining slice.
 pub fn skip_flags(input: &str) -> &str {
-    let mut rest = input.trim_start();
-    while rest.starts_with('-') || rest.starts_with('+') {
-        let flag_len = rest
-            .find(|c: char| c.is_ascii_whitespace())
-            .unwrap_or(rest.len());
-        rest = rest[flag_len..].trim_start();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_flag = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_flag {
+            if b.is_ascii_whitespace() {
+                in_flag = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b < 0x80 {
+            if b.is_ascii_whitespace() || b == 0x0B {
+                i += 1;
+            } else if b == b'-' || b == b'+' {
+                in_flag = true;
+                i += 1;
+            } else {
+                return &input[i..];
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                i += ch.len_utf8();
+            } else {
+                return &input[i..];
+            }
+        }
     }
-    rest
+    &input[len..]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,25 +419,42 @@ fn ends_with_line_continuation_inner(line: &str, mut can_start_comment: bool) ->
     false
 }
 
+/// Finds the next whitespace-delimited word byte range `[start, end)` at or after `from`.
+fn next_word_span(input: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = from;
+    let mut word_start: Option<usize> = None;
+
+    while i < len {
+        let b = bytes[i];
+        let (is_ws, step) = if b < 0x80 {
+            (b.is_ascii_whitespace() || b == 0x0B, 1)
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            (ch.is_whitespace(), ch.len_utf8())
+        };
+
+        if is_ws {
+            if let Some(start) = word_start {
+                return Some((start, i));
+            }
+        } else if word_start.is_none() {
+            word_start = Some(i);
+        }
+        i += step;
+    }
+
+    word_start.map(|start| (start, len))
+}
+
 /// Splits words with their start byte offsets in a string.
 pub fn split_words_with_offsets(input: &str) -> Vec<(usize, &str)> {
     let mut words = Vec::new();
-    let mut in_word = false;
-    let mut start = 0;
-
-    for (i, c) in input.char_indices() {
-        if c.is_whitespace() {
-            if in_word {
-                words.push((start, &input[start..i]));
-                in_word = false;
-            }
-        } else if !in_word {
-            start = i;
-            in_word = true;
-        }
-    }
-    if in_word {
-        words.push((start, &input[start..]));
+    let mut pos = 0;
+    while let Some((start, end)) = next_word_span(input, pos) {
+        words.push((start, &input[start..end]));
+        pos = end;
     }
     words
 }
@@ -583,13 +625,29 @@ pub(crate) fn split_line_statements_mid_word(line: &str) -> Vec<StatementSpan<'_
     split_line_statements_inner(line, true)
 }
 
-fn split_line_statements_inner(line: &str, starts_mid_word: bool) -> Vec<StatementSpan<'_>> {
-    let mut statements = Vec::new();
+/// Scans the next statement segment starting at `stmt_start`, returning
+/// `(stmt_start, seg_end, next_pos)` or `None` when `stmt_start >= line.len()`.
+fn next_statement_segment(
+    line: &str,
+    stmt_start: usize,
+    starts_mid_word: bool,
+) -> Option<(usize, usize, usize)> {
+    next_statement_segment_with(line, stmt_start, starts_mid_word, is_command_block_brace)
+}
+
+fn next_statement_segment_with(
+    line: &str,
+    stmt_start: usize,
+    starts_mid_word: bool,
+    mut is_block_brace: impl FnMut(&[u8], usize, usize, bool) -> bool,
+) -> Option<(usize, usize, usize)> {
     let bytes = line.as_bytes();
     let len = bytes.len();
-    let mut i = 0;
-    let mut stmt_start = 0;
+    if stmt_start >= len {
+        return None;
+    }
 
+    let mut i = stmt_start;
     let mut in_quote: Option<u8> = None;
     let mut paren_depth = 0;
     let mut param_brace_depth = 0;
@@ -634,57 +692,41 @@ fn split_line_statements_inner(line: &str, starts_mid_word: bool) -> Vec<Stateme
                                 b';' | b'&' | b'|' | b'(' | b')' | b'`' | b'{' | b'}'
                             )));
                 if is_comment_start {
-                    // Comment starts; capture current statement and stop for the line
-                    let candidate = &line[stmt_start..i];
-                    if !candidate.trim().is_empty() {
-                        statements.push(StatementSpan {
-                            text: candidate,
-                            start_byte: stmt_start,
-                        });
-                    }
-                    stmt_start = len;
-                    break;
+                    return Some((stmt_start, i, len));
                 }
             } else if b == b';' || b == b'&' || b == b'|' {
-                let candidate = &line[stmt_start..i];
-                if !candidate.trim().is_empty() {
-                    statements.push(StatementSpan {
-                        text: candidate,
-                        start_byte: stmt_start,
-                    });
-                }
-                if (b == b'&' && i + 1 < len && bytes[i + 1] == b'&')
+                let next_pos = if (b == b'&' && i + 1 < len && bytes[i + 1] == b'&')
                     || (b == b'|' && i + 1 < len && bytes[i + 1] == b'|')
                 {
-                    i += 1;
-                }
-                stmt_start = i + 1;
-            } else if (b == b'{' || b == b'}')
-                && is_command_block_brace(bytes, stmt_start, i, was_escaped)
+                    i + 2
+                } else {
+                    i + 1
+                };
+                return Some((stmt_start, i, next_pos));
+            } else if (b == b'{' || b == b'}') && is_block_brace(bytes, stmt_start, i, was_escaped)
             {
-                let candidate = &line[stmt_start..i];
-                if !candidate.trim().is_empty() {
-                    statements.push(StatementSpan {
-                        text: candidate,
-                        start_byte: stmt_start,
-                    });
-                }
-                stmt_start = i + 1;
+                return Some((stmt_start, i, i + 1));
             }
         }
         i += 1;
     }
 
-    if stmt_start < len {
-        let candidate = &line[stmt_start..len];
+    Some((stmt_start, len, len))
+}
+
+fn split_line_statements_inner(line: &str, starts_mid_word: bool) -> Vec<StatementSpan<'_>> {
+    let mut statements = Vec::new();
+    let mut pos = 0;
+    while let Some((start, end, next_pos)) = next_statement_segment(line, pos, starts_mid_word) {
+        let candidate = &line[start..end];
         if !candidate.trim().is_empty() {
             statements.push(StatementSpan {
                 text: candidate,
-                start_byte: stmt_start,
+                start_byte: start,
             });
         }
+        pos = next_pos;
     }
-
     statements
 }
 
@@ -812,61 +854,89 @@ pub(crate) fn skip_leading_shell_word(input: &str) -> usize {
     len
 }
 
+/// Finds the next declaration token byte range `[start, end)` at or after `from`,
+/// respecting quotes, escapes, parentheses, `#` comments, and `;` terminators.
+fn next_declaration_token(input: &str, from: usize) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = from;
+    let mut start: Option<usize> = None;
+    let mut in_quote: Option<u8> = None;
+    let mut paren_depth = 0;
+
+    while i < len {
+        let b = bytes[i];
+        if start.is_none() {
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'#' || b == b';' {
+                return None;
+            }
+            start = Some(i);
+        }
+
+        if b == b'\\' && in_quote != Some(b'\'') && i + 1 < len {
+            i += 2;
+            continue;
+        }
+
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' || b == b'`' {
+            in_quote = Some(b);
+        } else if b == b'(' {
+            paren_depth += 1;
+        } else if b == b')' {
+            if paren_depth > 0 {
+                paren_depth -= 1;
+            }
+        } else if paren_depth == 0 && (b.is_ascii_whitespace() || b == b';' || b == b'#') {
+            return start.map(|s| (s, i));
+        }
+        i += 1;
+    }
+
+    start.map(|s| (s, len))
+}
+
 /// Splits tokens in a declaration statement (`local`, `export`, `typeset`, etc.)
 /// respecting quotes and parentheses.
 pub fn split_declaration_tokens(input: &str) -> Vec<DeclarationToken<'_>> {
     let mut tokens = Vec::new();
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len || bytes[i] == b'#' || bytes[i] == b';' {
-            break;
-        }
-
-        let start = i;
-        let mut in_quote: Option<u8> = None;
-        let mut paren_depth = 0;
-
-        while i < len {
-            let b = bytes[i];
-
-            if b == b'\\' && in_quote != Some(b'\'') && i + 1 < len {
-                i += 2;
-                continue;
-            }
-
-            if let Some(q) = in_quote {
-                if b == q {
-                    in_quote = None;
-                }
-            } else if b == b'"' || b == b'\'' || b == b'`' {
-                in_quote = Some(b);
-            } else if b == b'(' {
-                paren_depth += 1;
-            } else if b == b')' {
-                if paren_depth > 0 {
-                    paren_depth -= 1;
-                }
-            } else if paren_depth == 0 && (b.is_ascii_whitespace() || b == b';' || b == b'#') {
-                break;
-            }
-            i += 1;
-        }
-
-        if start < i {
-            tokens.push(DeclarationToken {
-                text: &input[start..i],
-                byte_offset: start,
-            });
-        }
+    let mut pos = 0;
+    while let Some((start, end)) = next_declaration_token(input, pos) {
+        tokens.push(DeclarationToken {
+            text: &input[start..end],
+            byte_offset: start,
+        });
+        pos = end;
     }
-
     tokens
+}
+
+fn find_read_marker_pos(bytes: &[u8], leading: u8, trailing: u8) -> Option<usize> {
+    if bytes.len() < 6 {
+        return None;
+    }
+    let mut i = 0;
+    let limit = bytes.len() - 5;
+    while i < limit {
+        if bytes[i] == leading
+            && bytes[i + 1] == b'r'
+            && bytes[i + 2] == b'e'
+            && bytes[i + 3] == b'a'
+            && bytes[i + 4] == b'd'
+            && bytes[i + 5] == trailing
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Extracts a `read` command from a statement (supporting `while read ...`, `IFS= read ...`,
@@ -876,9 +946,10 @@ pub fn find_read_command(stmt_text: &str) -> Option<(usize, &str)> {
         return Some((0, &stmt_text[5..]));
     }
 
-    let markers = [" read ", "\tread ", " read\t", "\tread\t"];
-    for marker in markers {
-        if let Some(pos) = stmt_text.find(marker) {
+    let bytes = stmt_text.as_bytes();
+    let markers = [(b' ', b' '), (b'\t', b' '), (b' ', b'\t'), (b'\t', b'\t')];
+    for (leading, trailing) in markers {
+        if let Some(pos) = find_read_marker_pos(bytes, leading, trailing) {
             let read_start = pos + 1;
             return Some((read_start, &stmt_text[read_start + 5..]));
         }
@@ -895,15 +966,123 @@ pub fn find_read_command(stmt_text: &str) -> Option<(usize, &str)> {
     None
 }
 
-/// Extracts the heredoc delimiter from a line if one is introduced, e.g. `cat <<EOF` -> `"EOF"`.
-/// Skips comments and string literals so that `<<` inside `# ...` or `"..."` is ignored.
-pub fn detect_heredoc_delimiter(line: &str) -> Option<String> {
+fn skip_unicode_whitespace_with(
+    s: &str,
+    mut i: usize,
+    is_unicode_ws: &mut impl FnMut(char) -> bool,
+) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() || b == 0x0B {
+                i += 1;
+            } else {
+                break;
+            }
+        } else {
+            let ch = s[i..].chars().next().unwrap();
+            if is_unicode_ws(ch) {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    i
+}
+
+fn parse_heredoc_delimiter_after_op_with(
+    after_op: &str,
+    mut is_unicode_ws: impl FnMut(char) -> bool,
+    mut is_unicode_alnum: impl FnMut(char) -> bool,
+) -> Option<&str> {
+    let rest = after_op.strip_prefix('-').unwrap_or(after_op);
+    let bytes = rest.as_bytes();
+    let len = bytes.len();
+
+    let start = skip_unicode_whitespace_with(rest, 0, &mut is_unicode_ws);
+    if start >= len {
+        return None;
+    }
+
+    let token = match bytes[start] {
+        q @ (b'\'' | b'"') => {
+            let tok_start = start + 1;
+            let mut end = tok_start;
+            while end < len && bytes[end] != q {
+                end += 1;
+            }
+            &rest[tok_start..end]
+        }
+        first => {
+            let tok_start = if first == b'\\' {
+                skip_unicode_whitespace_with(rest, start + 1, &mut is_unicode_ws)
+            } else {
+                start
+            };
+            if tok_start >= len {
+                return None;
+            }
+            let mut end = tok_start;
+            while end < len {
+                let b = bytes[end];
+                if b < 0x80 {
+                    if b.is_ascii_whitespace() || b == 0x0B {
+                        break;
+                    }
+                    end += 1;
+                } else {
+                    let ch = rest[end..].chars().next().unwrap();
+                    if is_unicode_ws(ch) {
+                        break;
+                    }
+                    end += ch.len_utf8();
+                }
+            }
+            &rest[tok_start..end]
+        }
+    };
+
+    let tbytes = token.as_bytes();
+    let mut tstart = 0;
+    while tstart < tbytes.len() && matches!(tbytes[tstart], b';' | b'|' | b'&' | b')' | b'(' | b'>')
+    {
+        tstart += 1;
+    }
+    let mut tend = tbytes.len();
+    while tend > tstart && matches!(tbytes[tend - 1], b';' | b'|' | b'&' | b')' | b'(' | b'>') {
+        tend -= 1;
+    }
+    if tstart == tend {
+        return None;
+    }
+    let clean = &token[tstart..tend];
+    let cbytes = clean.as_bytes();
+    let mut ci = 0;
+    while ci < cbytes.len() {
+        let b = cbytes[ci];
+        if b < 0x80 {
+            if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                return None;
+            }
+            ci += 1;
+        } else {
+            let ch = clean[ci..].chars().next().unwrap();
+            if !is_unicode_alnum(ch) {
+                return None;
+            }
+            ci += ch.len_utf8();
+        }
+    }
+    Some(clean)
+}
+
+fn find_next_heredoc_op(line: &str, from: usize, param_brace_depth: &mut usize) -> Option<usize> {
     let bytes = line.as_bytes();
     let len = bytes.len();
-    let mut i = 0;
+    let mut i = from;
     let mut in_quote: Option<u8> = None;
-
-    let mut param_brace_depth: usize = 0;
 
     while i < len {
         let b = bytes[i];
@@ -928,12 +1107,12 @@ pub fn detect_heredoc_delimiter(line: &str) -> Option<String> {
         }
 
         if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
-            param_brace_depth += 1;
+            *param_brace_depth += 1;
             i += 2;
             continue;
-        } else if b == b'}' && param_brace_depth > 0 {
-            param_brace_depth -= 1;
-        } else if param_brace_depth == 0 && b == b'#' {
+        } else if b == b'}' && *param_brace_depth > 0 {
+            *param_brace_depth -= 1;
+        } else if *param_brace_depth == 0 && b == b'#' {
             let is_comment_start = i == 0
                 || bytes[i - 1].is_ascii_whitespace()
                 || bytes[i - 1] == b';'
@@ -952,38 +1131,33 @@ pub fn detect_heredoc_delimiter(line: &str) -> Option<String> {
                 i += 2;
                 continue;
             }
-            let mut rest = &line[i + 2..];
-            if let Some(stripped) = rest.strip_prefix('-') {
-                rest = stripped;
-            }
-            let trimmed = rest.trim_start();
-            let delim_token = if let Some(stripped) = trimmed.strip_prefix('\'') {
-                stripped.split('\'').next()
-            } else if let Some(stripped) = trimmed.strip_prefix('"') {
-                stripped.split('"').next()
-            } else if let Some(stripped) = trimmed.strip_prefix('\\') {
-                stripped.split_whitespace().next()
-            } else {
-                trimmed.split_whitespace().next()
-            };
-            if let Some(delim) = delim_token {
-                let clean_delim = delim.trim_matches(|c: char| {
-                    c == ';' || c == '|' || c == '&' || c == ')' || c == '(' || c == '>'
-                });
-                if !clean_delim.is_empty()
-                    && clean_delim
-                        .chars()
-                        .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
-                {
-                    return Some(clean_delim.to_string());
-                }
-            }
-            i += 2;
-            continue;
+            return Some(i + 2);
         }
         i += 1;
     }
     None
+}
+
+fn find_heredoc_delimiter_slice(line: &str) -> Option<&str> {
+    let mut pos = 0;
+    let mut param_brace_depth = 0;
+    while let Some(after_op_idx) = find_next_heredoc_op(line, pos, &mut param_brace_depth) {
+        if let Some(clean_delim) = parse_heredoc_delimiter_after_op_with(
+            &line[after_op_idx..],
+            char::is_whitespace,
+            char::is_alphanumeric,
+        ) {
+            return Some(clean_delim);
+        }
+        pos = after_op_idx;
+    }
+    None
+}
+
+/// Extracts the heredoc delimiter from a line if one is introduced, e.g. `cat <<EOF` -> `"EOF"`.
+/// Skips comments and string literals so that `<<` inside `# ...` or `"..."` is ignored.
+pub fn detect_heredoc_delimiter(line: &str) -> Option<String> {
+    find_heredoc_delimiter_slice(line).map(str::to_string)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1102,18 +1276,68 @@ fn scan_brace_line(
     (safe_start, None)
 }
 
+fn trim_heredoc_closing_line_with<'a>(
+    line: &'a str,
+    is_unicode_ws: &mut impl FnMut(char) -> bool,
+) -> &'a str {
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && bytes[start] == b'\t' {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start {
+        let b = bytes[end - 1];
+        if b < 0x80 {
+            if b.is_ascii_whitespace() || b == 0x0B {
+                end -= 1;
+            } else {
+                break;
+            }
+        } else {
+            let mut ch_start = end - 1;
+            while ch_start > start && (bytes[ch_start] & 0xC0) == 0x80 {
+                ch_start -= 1;
+            }
+            let ch = line[ch_start..end].chars().next().unwrap();
+            if is_unicode_ws(ch) {
+                end = ch_start;
+            } else {
+                break;
+            }
+        }
+    }
+    &line[start..end]
+}
+
 /// Finds the closing `}` matching the opening `{` starting at `(open_line, open_byte_col)`.
 pub fn find_matching_closing_brace(
     lines: &[&str],
     open_line: usize,
     open_byte_col: usize,
 ) -> (usize, u32) {
+    find_matching_closing_brace_with(
+        lines,
+        open_line,
+        open_byte_col,
+        char::is_whitespace,
+        find_heredoc_delimiter_slice,
+    )
+}
+
+fn find_matching_closing_brace_with<'a>(
+    lines: &[&'a str],
+    open_line: usize,
+    open_byte_col: usize,
+    mut is_unicode_ws: impl FnMut(char) -> bool,
+    mut detect_heredoc: impl FnMut(&'a str) -> Option<&'a str>,
+) -> (usize, u32) {
     let mut state = BraceScanState::default();
-    let mut heredoc_delimiter: Option<String> = None;
+    let mut heredoc_delimiter: Option<&str> = None;
 
     for (line_idx, line) in lines.iter().enumerate().skip(open_line) {
-        if let Some(ref delim) = heredoc_delimiter {
-            if line.trim_start_matches('\t').trim_end() == delim {
+        if let Some(delim) = heredoc_delimiter {
+            if trim_heredoc_closing_line_with(line, &mut is_unicode_ws) == delim {
                 heredoc_delimiter = None;
             }
             continue;
@@ -1130,11 +1354,12 @@ pub fn find_matching_closing_brace(
             return (line_idx, end_u16);
         }
 
-        if state.depth > 0
+        if line_idx + 1 < lines.len()
+            && state.depth > 0
             && !state.in_single_quote
             && !state.in_double_quote
             && !state.in_backtick
-            && let Some(delim) = detect_heredoc_delimiter(&line[safe_start..])
+            && let Some(delim) = detect_heredoc(&line[safe_start..])
         {
             heredoc_delimiter = Some(delim);
         }
@@ -2227,6 +2452,63 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_refactored_syntax_helpers_unicode_and_edges() {
+        for (input, expected) in [
+            ("", ""),
+            ("a", "a"),
+            ("\x0ba", "a"),
+            ("-x", ""),
+            ("-x a", "a"),
+            ("+y a", "a"),
+            ("\u{3000}-x \u{3000}a", "a"),
+            ("-a\u{3000}b", ""),
+            ("あ", "あ"),
+        ] {
+            assert_eq!(skip_flags(input), expected, "skip_flags({input:?})");
+        }
+
+        assert_eq!(
+            split_words_with_offsets("あ\u{3000}い\x0bう"),
+            vec![(0, "あ"), (6, "い"), (10, "う")]
+        );
+        assert_eq!(
+            split_words_with_offsets("  日本語  テスト  "),
+            vec![(2, "日本語"), (13, "テスト")]
+        );
+
+        for (line, expected) in [
+            ("<<", None),
+            ("<<   ", None),
+            ("<<\\", None),
+            ("<<;;", None),
+            ("<<a$b", None),
+            ("<<あ！", None),
+            ("<<\u{3000}EOF", Some("EOF")),
+            ("<<日本語", Some("日本語")),
+            ("<<日本語\u{3000}x", Some("日本語")),
+            ("<<'a'", Some("a")),
+            ("<<\"a\"", Some("a")),
+            ("<<\\a", Some("a")),
+            ("<<\\ a", Some("a")),
+            ("<<;a;", Some("a")),
+        ] {
+            assert_eq!(
+                detect_heredoc_delimiter(line),
+                expected.map(str::to_string),
+                "detect_heredoc_delimiter({line:?})"
+            );
+        }
+        assert_eq!(
+            find_matching_closing_brace(&["{ <<EOF", "あ", "\tEOF\u{3000} ", "}"], 0, 0),
+            (3, 1)
+        );
+        assert_eq!(
+            find_matching_closing_brace(&["{ <<EOF", "}", "\tEOF", "}"], 0, 0),
+            (3, 1)
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -3153,6 +3435,529 @@ mod kani_proofs {
                         assert_eq!(result, Some((1, 1)));
                     }
                 }
+            });
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_byte_to_utf16_col_upper_bound() {
+        with_any_utf8::<6>(|line| {
+            let b: usize = kani::any();
+            let col = byte_to_utf16_col(line, b);
+            let total_u16 = line.encode_utf16().count() as u32;
+            assert!(col <= total_u16);
+            if b == 0 {
+                assert_eq!(col, 0);
+            }
+            if b >= line.len() {
+                assert_eq!(col, total_u16);
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn kani_fast_skip_flags_safety_and_invariants() {
+        with_any_utf8::<5>(|input| {
+            let rest = skip_flags(input);
+            assert!(rest.len() <= input.len());
+            let offset = input.len() - rest.len();
+            assert!(input.is_char_boundary(offset));
+            let expected = &input[offset..];
+            assert!(rest.as_ptr() == expected.as_ptr() && rest.len() == expected.len());
+            assert!(!rest.starts_with('-') && !rest.starts_with('+'));
+            if let Some(c) = rest.chars().next() {
+                assert!(!c.is_whitespace());
+            }
+            if input == "-x a" || input == "+x a" {
+                assert_eq!(rest, "a");
+            }
+            if input == "-x" {
+                assert!(rest.is_empty());
+            }
+            if input.as_bytes().first() == Some(&b'a') {
+                assert_eq!(rest, input);
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn kani_fast_split_words_with_offsets_step_invariants() {
+        with_any_utf8::<5>(|input| {
+            let from: usize = kani::any();
+            kani::assume(from <= input.len() && input.is_char_boundary(from));
+
+            match next_word_span(input, from) {
+                Some((start, end)) => {
+                    assert!(from <= start);
+                    assert!(start < end);
+                    assert!(end <= input.len());
+                    assert!(input.is_char_boundary(start));
+                    assert!(input.is_char_boundary(end));
+                    let _ = &input[start..end];
+
+                    if let Some((s2, e2)) = next_word_span(input, end) {
+                        assert!(s2 > end);
+                        assert!(s2 < e2);
+                        assert!(e2 <= input.len());
+                        assert!(input.is_char_boundary(s2));
+                        assert!(input.is_char_boundary(e2));
+                        let _ = &input[s2..e2];
+                    }
+                }
+                None => {
+                    if from == 0 && input.as_bytes().first() == Some(&b'a') {
+                        panic!("unexpected None");
+                    }
+                }
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_split_declaration_tokens_step_invariants() {
+        with_any_utf8::<6>(|input| {
+            let from: usize = kani::any();
+            kani::assume(from <= input.len() && input.is_char_boundary(from));
+
+            let step1 = next_declaration_token(input, from);
+            match step1 {
+                Some((start, end)) => {
+                    assert!(from <= start);
+                    assert!(start < end);
+                    assert!(end <= input.len());
+                    assert!(input.is_char_boundary(start));
+                    assert!(input.is_char_boundary(end));
+                    let _ = &input[start..end];
+
+                    let step2 = next_declaration_token(input, end);
+                    if let Some((s2, e2)) = step2 {
+                        assert!(s2 > end);
+                        assert!(s2 < e2);
+                        assert!(e2 <= input.len());
+                        assert!(input.is_char_boundary(s2));
+                        assert!(input.is_char_boundary(e2));
+                        let _ = &input[s2..e2];
+                    }
+
+                    if from == 0 {
+                        if input == "'a b'" || input == "\"a b\"" || input == "(a b)" {
+                            assert_eq!(step1, Some((0, input.len())));
+                            assert_eq!(step2, None);
+                        }
+                        if input == "a b#c" {
+                            assert_eq!(step1, Some((0, 1)));
+                            assert_eq!(step2, Some((2, 3)));
+                            assert_eq!(next_declaration_token(input, 3), None);
+                        }
+                    }
+                }
+                None => {
+                    if from == 0
+                        && (input == "'a b'"
+                            || input == "\"a b\""
+                            || input == "(a b)"
+                            || input == "a b#c")
+                    {
+                        panic!("unexpected None");
+                    }
+                }
+            }
+
+            if from == 0 && (input.starts_with('#') || input.starts_with(';')) {
+                assert_eq!(step1, None);
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn kani_fast_skip_leading_shell_word_invariants() {
+        with_any_utf8::<7>(|input| {
+            let bytes = input.as_bytes();
+            let pos = skip_leading_shell_word(input);
+            assert!(pos <= input.len());
+            assert!(input.is_char_boundary(pos));
+            if pos < bytes.len() {
+                assert!(matches!(bytes[pos], b' ' | b'\t'));
+            }
+            if bytes.first().is_some_and(|&b| b == b' ' || b == b'\t') {
+                assert_eq!(pos, 0);
+            }
+            if bytes == b"\\ a b" {
+                assert_eq!(pos, 3);
+            }
+            if bytes == b"'a b' c" || bytes == b"\"a b\" c" {
+                assert_eq!(pos, 5);
+            }
+            if bytes == b"$'a b' " || bytes == b"${a b} " || bytes == b"$(a b) " {
+                assert_eq!(pos, 6);
+            }
+            if bytes == b"'a b" {
+                assert_eq!(pos, 4);
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_ends_with_line_continuation_mid_word_invariants() {
+        with_any_utf8::<6>(|line| {
+            let normal = ends_with_line_continuation(line);
+            let mid = ends_with_line_continuation_mid_word(line);
+            if !line.starts_with('#') {
+                assert_eq!(mid, normal);
+            }
+            if line.starts_with('#') {
+                assert!(!normal);
+            }
+            if normal {
+                assert!(mid);
+            }
+            let trimmed = line.strip_suffix('\r').unwrap_or(line);
+            if mid {
+                assert!(trimmed.ends_with('\\'));
+                assert!(trimmed.is_char_boundary(trimmed.len() - 1));
+            }
+            let bytes = line.as_bytes();
+            if bytes == b"#\\" || bytes == b"#\\\r" || bytes == b"#a\\" {
+                assert!(mid);
+            }
+            if bytes == b"#\\\\" || bytes == b"# #\\" {
+                assert!(!mid);
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_fast_find_read_command_invariants() {
+        with_any_utf8::<8>(|stmt| {
+            let res = find_read_command(stmt);
+            match res {
+                Some((read_start, after)) => {
+                    assert!(read_start + 5 <= stmt.len());
+                    assert!(stmt.is_char_boundary(read_start));
+                    assert!(stmt.is_char_boundary(read_start + 5));
+                    assert_eq!(&stmt[read_start..read_start + 4], "read");
+                    let delim = stmt.as_bytes()[read_start + 4];
+                    assert!(matches!(delim, b' ' | b'\t' | b'\\'));
+                    if delim == b'\\' {
+                        assert!(after.is_empty());
+                        assert_eq!(read_start + 5, stmt.len());
+                    }
+                    if read_start > 0 {
+                        assert!(matches!(stmt.as_bytes()[read_start - 1], b' ' | b'\t'));
+                    }
+                    let expected = &stmt[read_start + 5..];
+                    assert!(after.as_ptr() == expected.as_ptr() && after.len() == expected.len());
+                }
+                None => {
+                    assert_ne!(stmt, "read\\");
+                    assert!(!stmt.starts_with("read "));
+                    assert!(!stmt.starts_with("read\t"));
+                    assert!(!stmt.ends_with(" read\\"));
+                    assert!(!stmt.ends_with("\tread\\"));
+                }
+            }
+            if stmt == "read\\" {
+                assert_eq!(res, Some((0, "")));
+            }
+            if stmt == "a read\\" {
+                assert_eq!(res, Some((2, "")));
+            }
+            if stmt == "a\tread\\" {
+                assert_eq!(res, Some((2, "")));
+            }
+            if stmt == "read\\ " {
+                assert_eq!(res, None);
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_split_line_statements_utf8_invariants() {
+        with_any_utf8::<6>(|line| {
+            let stmt_start: usize = kani::any();
+            kani::assume(stmt_start <= line.len() && line.is_char_boundary(stmt_start));
+            let mid_word: bool = kani::any();
+
+            let seg =
+                next_statement_segment_with(line, stmt_start, mid_word, |_, _, _, _| kani::any());
+            if stmt_start >= line.len() {
+                assert_eq!(seg, None);
+            } else if let Some((start, end, next_pos)) = seg {
+                assert_eq!(start, stmt_start);
+                assert!(start <= end);
+                assert!(end <= next_pos);
+                assert!(next_pos <= line.len());
+                assert!(next_pos > start);
+                assert!(line.is_char_boundary(end));
+                assert!(line.is_char_boundary(next_pos));
+                if next_pos < line.len() {
+                    assert!(next_pos > end);
+                }
+                let _ = &line[start..end];
+                if stmt_start == 0 {
+                    if !mid_word && line.starts_with('#') {
+                        assert_eq!((end, next_pos), (0, line.len()));
+                    }
+                    if mid_word && line == "#a" {
+                        assert_eq!((end, next_pos), (2, 2));
+                    }
+                }
+            } else {
+                panic!("unexpected None");
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn kani_deep_split_line_statements_shell_symbols_invariants() {
+        const ALPHABET: [u8; 16] = [
+            b'a', b' ', b';', b'&', b'|', b'#', b'{', b'}', b'(', b')', b'$', b'\'', b'"', b'`',
+            b'\\', b'!',
+        ];
+        let mut buf = [0u8; 5];
+        let mut idx = 0;
+        while idx < buf.len() {
+            buf[idx] = ALPHABET[(kani::any::<u8>() & 0x0F) as usize];
+            idx += 1;
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        // SAFETY: `ALPHABET` contains only ASCII bytes.
+        let line = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let mid_word: bool = kani::any();
+
+        let step1 = next_statement_segment(line, 0, mid_word);
+        if let Some((start1, end1, next1)) = step1 {
+            assert_eq!(start1, 0);
+            assert!(start1 <= end1 && end1 <= next1 && next1 <= len);
+            assert!(next1 > start1);
+            if next1 < len {
+                assert!(next1 > end1);
+            }
+        } else {
+            assert_eq!(len, 0);
+        }
+
+        if line == "a&&b" || line == "a||b" {
+            assert_eq!(step1, Some((0, 1, 3)));
+        }
+        if line == "a;b" {
+            assert_eq!(step1, Some((0, 1, 2)));
+        }
+        if line == "{a;b}" {
+            assert_eq!(step1, Some((0, 0, 1)));
+        }
+        if line == "'a;b'" || line == "\"a;b\"" || line == "${a;}" || line == "(a;b)" {
+            assert_eq!(step1, Some((0, len, len)));
+        }
+        if line == "#a;b" {
+            if mid_word {
+                assert_eq!(step1, Some((0, 2, 3)));
+            } else {
+                assert_eq!(step1, Some((0, 0, 4)));
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_fast_find_next_heredoc_op_invariants() {
+        with_any_utf8::<6>(|line| {
+            let from: usize = kani::any();
+            kani::assume(from <= line.len() && line.is_char_boundary(from));
+            let initial_param: usize = kani::any();
+            kani::assume(initial_param <= 2);
+            let mut param_brace_depth = initial_param;
+
+            let res = find_next_heredoc_op(line, from, &mut param_brace_depth);
+            let bytes = line.as_bytes();
+            if let Some(after_op) = res {
+                assert!(after_op >= from + 2);
+                assert!(after_op <= line.len());
+                assert!(line.is_char_boundary(after_op));
+                assert_eq!(&line[after_op - 2..after_op], "<<");
+                assert!(!(after_op >= 3 && bytes[after_op - 3] == b'<'));
+                assert!(!(after_op < bytes.len() && bytes[after_op] == b'<'));
+            }
+            if from == 0 && initial_param == 0 {
+                if line.starts_with('#') || bytes == b"<<<a" || bytes == b"\\<<a" {
+                    assert_eq!(res, None);
+                }
+                if bytes == b"<<a" {
+                    assert_eq!(res, Some(2));
+                }
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_fast_parse_heredoc_delimiter_after_op_utf8_invariants() {
+        with_any_utf8::<4>(|after_op| {
+            let res =
+                parse_heredoc_delimiter_after_op_with(after_op, |_| kani::any(), |_| kani::any());
+            if let Some(delim) = res {
+                assert!(!delim.is_empty());
+                assert!(delim.len() <= after_op.len());
+                let bytes = delim.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b < 0x80 {
+                        assert!(b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                    }
+                    i += 1;
+                }
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn kani_fast_parse_heredoc_delimiter_after_op_ascii_invariants() {
+        const ALPHABET: [u8; 16] = [
+            b'-', b'\'', b'"', b'\\', b' ', b'\t', b';', b'|', b'&', b')', b'(', b'>', b'a', b'0',
+            b'_', b'!',
+        ];
+        let mut buf = [0u8; 5];
+        let mut idx = 0;
+        while idx < buf.len() {
+            buf[idx] = ALPHABET[(kani::any::<u8>() & 0x0F) as usize];
+            idx += 1;
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        // SAFETY: `ALPHABET` contains only ASCII bytes.
+        let after_op = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let res =
+            parse_heredoc_delimiter_after_op_with(after_op, |_| unreachable!(), |_| unreachable!());
+        if let Some(delim) = res {
+            assert!(!delim.is_empty());
+            assert!(delim.len() <= after_op.len());
+            let bytes = delim.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                assert!(b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                i += 1;
+            }
+        }
+        if after_op == "-a"
+            || after_op == "'a'"
+            || after_op == "\"a\""
+            || after_op == "\\a"
+            || after_op == ";a;"
+            || after_op == "- 'a'"
+            || after_op == "- \"a\""
+        {
+            assert_eq!(res, Some("a"));
+        }
+        if after_op.is_empty() || after_op == " " {
+            assert_eq!(res, None);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn kani_deep_detect_heredoc_delimiter_shell_symbols() {
+        const ALPHABET: [u8; 16] = [
+            b'<', b'-', b'\'', b'"', b'`', b'\\', b'#', b' ', b';', b'$', b'{', b'}', b'a', b'_',
+            b'1', b'!',
+        ];
+        let mut buf = [0u8; 6];
+        let mut idx = 0;
+        while idx < buf.len() {
+            buf[idx] = ALPHABET[(kani::any::<u8>() & 0x0F) as usize];
+            idx += 1;
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        // SAFETY: `ALPHABET` contains only ASCII bytes.
+        let line = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let mut depth = 0;
+        let res = find_next_heredoc_op(line, 0, &mut depth).and_then(|after_op| {
+            parse_heredoc_delimiter_after_op_with(
+                &line[after_op..],
+                |_| unreachable!(),
+                |_| unreachable!(),
+            )
+        });
+        if let Some(delim) = res {
+            assert!(!delim.is_empty());
+            assert!(delim.len() + 2 <= line.len());
+            let bytes = delim.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                assert!(b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                i += 1;
+            }
+        }
+        if line == "<<'a'" || line == "<<-\"a\"" {
+            assert_eq!(res, Some("a"));
+        }
+        if line == "'<<a'" || line == "\"a<<b\"" {
+            assert_eq!(res, None);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn kani_fast_find_matching_closing_brace_single_line_safety() {
+        let any_open_line: usize = kani::any();
+        let open_byte_col: usize = kani::any();
+        assert_eq!(
+            find_matching_closing_brace(&[], any_open_line, open_byte_col),
+            (0, 0)
+        );
+
+        with_any_utf8::<4>(|line| {
+            let lines = [line];
+            let line_end_u16 = byte_to_utf16_col(line, line.len());
+
+            let (end_line, end_u16) = find_matching_closing_brace(&lines, 0, open_byte_col);
+            assert!(end_line < lines.len());
+            assert!(end_u16 <= line_end_u16);
+
+            let (oob_line, oob_u16) = find_matching_closing_brace(&lines, 1, open_byte_col);
+            assert!(oob_line < lines.len());
+            assert_eq!(oob_u16, line_end_u16);
+
+            if open_byte_col == 0 && line == "{}" {
+                assert_eq!((end_line, end_u16), (0, 2));
+            }
+            if open_byte_col == 0 && line == "{a}" {
+                assert_eq!((end_line, end_u16), (0, 3));
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn kani_deep_find_matching_closing_brace_multiline_safety_and_invariants() {
+        with_any_utf8::<3>(|line0| {
+            with_any_utf8::<3>(|line1| {
+                let lines = [line0, line1];
+                let open_byte_col: usize = kani::any();
+
+                let (end_line, end_u16) = find_matching_closing_brace_with(
+                    &lines,
+                    0,
+                    open_byte_col,
+                    |_| kani::any(),
+                    |_| if kani::any() { Some("a") } else { None },
+                );
+                assert!(end_line < lines.len());
+                assert!(end_u16 <= byte_to_utf16_col(lines[end_line], lines[end_line].len()));
             });
         });
     }
