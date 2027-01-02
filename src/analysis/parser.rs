@@ -5,9 +5,10 @@ use crate::analysis::model::{
 };
 use crate::analysis::syntax::{
     byte_to_utf16_col, detect_heredoc_delimiter, ends_with_line_continuation,
-    find_matching_closing_brace, find_opening_brace, find_read_command, is_func_ident_char,
-    is_reserved_keyword, is_var_ident_char, range_contains, skip_flags, split_declaration_tokens,
-    split_line_statements, split_words_with_offsets,
+    ends_with_line_continuation_mid_word, find_matching_closing_brace, find_opening_brace,
+    find_read_command, is_func_ident_char, is_reserved_keyword, is_var_ident_char, range_contains,
+    skip_flags, skip_leading_shell_word, split_declaration_tokens, split_line_statements,
+    split_line_statements_mid_word, split_words_with_offsets,
 };
 
 const DECL_KEYWORDS: &[&str] = &[
@@ -75,6 +76,34 @@ enum PendingContinuation {
     Read,
 }
 
+enum ContinuationBoundary {
+    Separated,
+    GluedKeyword,
+    GluedToken,
+}
+
+struct PendingState {
+    kind: PendingContinuation,
+    boundary: ContinuationBoundary,
+}
+
+fn continuation_boundary(line: &str, keyword_only_glued: bool) -> ContinuationBoundary {
+    if keyword_only_glued {
+        return ContinuationBoundary::GluedKeyword;
+    }
+    let trimmed_cr = line.strip_suffix('\r').unwrap_or(line);
+    let before_bs = &trimmed_cr[..trimmed_cr.len() - 1];
+    if before_bs
+        .as_bytes()
+        .last()
+        .is_some_and(|b| !b.is_ascii_whitespace())
+    {
+        ContinuationBoundary::GluedToken
+    } else {
+        ContinuationBoundary::Separated
+    }
+}
+
 /// Parses a Zsh document in a single pass into a unified `DocumentIndex`.
 pub fn parse_document(text: &str) -> DocumentIndex {
     let lines: Vec<&str> = text.lines().collect();
@@ -84,7 +113,7 @@ pub fn parse_document(text: &str) -> DocumentIndex {
     let mut sources = Vec::new();
 
     let mut heredoc_delimiter: Option<String> = None;
-    let mut pending: Option<PendingContinuation> = None;
+    let mut pending: Option<PendingState> = None;
 
     for (line_idx, &line) in lines.iter().enumerate() {
         if let Some(ref delim) = heredoc_delimiter {
@@ -100,11 +129,26 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             pending = None;
         }
 
-        let has_line_continuation = ends_with_line_continuation(line);
+        let starts_mid_word = pending.as_ref().is_some_and(|state| {
+            !matches!(state.boundary, ContinuationBoundary::Separated)
+                && !line
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| matches!(b, b' ' | b'\t'))
+        });
+        let has_line_continuation = if starts_mid_word {
+            ends_with_line_continuation_mid_word(line)
+        } else {
+            ends_with_line_continuation(line)
+        };
         let mut current_pending = pending.take();
-        let mut next_pending: Option<PendingContinuation> = None;
+        let mut next_pending: Option<PendingState> = None;
 
-        let stmts = split_line_statements(line);
+        let stmts = if starts_mid_word {
+            split_line_statements_mid_word(line)
+        } else {
+            split_line_statements(line)
+        };
         if stmts.is_empty() {
             continue;
         }
@@ -122,18 +166,60 @@ pub fn parse_document(text: &str) -> DocumentIndex {
 
             let trimmed = stmt.text.trim_start();
             let trimmed_end = trimmed.trim_end();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+            if trimmed.is_empty()
+                || (trimmed.starts_with('#') && !(starts_mid_word && continues_prev_line))
+            {
                 continue;
             }
 
             let stmt_indent = stmt.text.len() - trimmed.len();
             let stmt_offset = stmt.start_byte + stmt_indent;
 
+            let (pending_kind, effective_trimmed, effective_offset) = match pending_for_this_stmt {
+                None => (None, trimmed, stmt_offset),
+                Some(state) => {
+                    let has_leading_ws = line
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| matches!(b, b' ' | b'\t'));
+                    match state.boundary {
+                        ContinuationBoundary::Separated => (Some(state.kind), trimmed, stmt_offset),
+                        ContinuationBoundary::GluedKeyword => {
+                            if !has_leading_ws {
+                                if trimmed == "\\" && is_last_stmt && has_line_continuation {
+                                    next_pending = Some(state);
+                                }
+                                continue;
+                            }
+                            (Some(state.kind), trimmed, stmt_offset)
+                        }
+                        ContinuationBoundary::GluedToken => {
+                            if !has_leading_ws {
+                                if trimmed == "\\" && is_last_stmt && has_line_continuation {
+                                    next_pending = Some(state);
+                                    continue;
+                                }
+                                let skip_len = skip_leading_shell_word(trimmed);
+                                let rest = &trimmed[skip_len..];
+                                let rest_trimmed = rest.trim_start();
+                                let ws_len = rest.len() - rest_trimmed.len();
+                                (
+                                    Some(state.kind),
+                                    rest_trimmed,
+                                    stmt_offset + skip_len + ws_len,
+                                )
+                            } else {
+                                (Some(state.kind), trimmed, stmt_offset)
+                            }
+                        }
+                    }
+                }
+            };
+
             // 1. Source / `.` directives
-            let is_pending_source =
-                matches!(pending_for_this_stmt, Some(PendingContinuation::Source));
+            let is_pending_source = matches!(pending_kind, Some(PendingContinuation::Source));
             if is_pending_source
-                || (pending_for_this_stmt.is_none()
+                || (pending_kind.is_none()
                     && (trimmed == "source"
                         || trimmed == "source\\"
                         || trimmed.starts_with("source ")
@@ -144,14 +230,20 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                         || trimmed.starts_with(".\t")))
             {
                 let parsed_source = if is_pending_source {
-                    Some((trimmed, stmt_offset, stmt_offset))
+                    Some((effective_trimmed, effective_offset, effective_offset))
                 } else if trimmed == "source"
                     || trimmed == "source\\"
                     || trimmed == "."
                     || trimmed == ".\\"
                 {
                     if is_last_stmt && has_line_continuation {
-                        next_pending = Some(PendingContinuation::Source);
+                        next_pending = Some(PendingState {
+                            kind: PendingContinuation::Source,
+                            boundary: continuation_boundary(
+                                line,
+                                trimmed == "source\\" || trimmed == ".\\",
+                            ),
+                        });
                     }
                     None
                 } else if trimmed.starts_with("source ") || trimmed.starts_with("source\t") {
@@ -164,7 +256,10 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                     let after_trimmed = after_cmd.trim_start();
                     if after_trimmed.is_empty() || after_trimmed == "\\" {
                         if is_last_stmt && has_line_continuation {
-                            next_pending = Some(PendingContinuation::Source);
+                            next_pending = Some(PendingState {
+                                kind: PendingContinuation::Source,
+                                boundary: continuation_boundary(line, false),
+                            });
                         }
                     } else {
                         let arg_trim_len = after_cmd.len() - after_trimmed.len();
@@ -212,21 +307,20 @@ pub fn parse_document(text: &str) -> DocumentIndex {
 
             // 2. Shell Functions
             // 2.1 Keyword style: `function [flags] func [()] ...`
-            let is_pending_function =
-                matches!(pending_for_this_stmt, Some(PendingContinuation::Function));
+            let is_pending_function = matches!(pending_kind, Some(PendingContinuation::Function));
             if is_pending_function
-                || (pending_for_this_stmt.is_none()
+                || (pending_kind.is_none()
                     && (trimmed.starts_with("function ")
                         || trimmed.starts_with("function\t")
                         || trimmed == "function"
                         || trimmed == "function\\"))
             {
-                let (after_kw, kw_prefix_len) = if is_pending_function {
-                    (trimmed, 0)
+                let (after_kw, kw_prefix_len, base_offset) = if is_pending_function {
+                    (effective_trimmed, 0, effective_offset)
                 } else if trimmed.len() > 8 {
-                    (&trimmed[8..], 8)
+                    (&trimmed[8..], 8, stmt_offset)
                 } else {
-                    ("", trimmed.len())
+                    ("", trimmed.len(), stmt_offset)
                 };
                 let after_kw_trimmed = after_kw.trim_start();
                 let kw_spaces = after_kw.len() - after_kw_trimmed.len();
@@ -238,9 +332,14 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                     .take_while(|c| is_func_ident_char(*c) && *c != '(' && *c != '{')
                     .collect();
 
-                if name.is_empty() && is_last_stmt && has_line_continuation && !is_pending_function
-                {
-                    next_pending = Some(PendingContinuation::Function);
+                if (rest.is_empty() || rest == "\\") && is_last_stmt && has_line_continuation {
+                    next_pending = Some(PendingState {
+                        kind: PendingContinuation::Function,
+                        boundary: continuation_boundary(
+                            line,
+                            !is_pending_function && trimmed == "function\\",
+                        ),
+                    });
                     continue;
                 }
 
@@ -262,7 +361,7 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                         || after_parens.starts_with('#')
                         || after_parens.starts_with('\\')
                     {
-                        let name_start_byte = stmt_offset + kw_prefix_len + kw_spaces + flag_len;
+                        let name_start_byte = base_offset + kw_prefix_len + kw_spaces + flag_len;
                         let name_end_byte = name_start_byte + name.len();
                         let sel_start_u16 = byte_to_utf16_col(line, name_start_byte);
                         let sel_end_u16 = byte_to_utf16_col(line, name_end_byte);
@@ -271,7 +370,7 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                             Position::new(line_idx as u32, sel_end_u16),
                         );
 
-                        let func_start_u16 = byte_to_utf16_col(line, stmt_offset);
+                        let func_start_u16 = byte_to_utf16_col(line, base_offset);
                         let (end_line, end_u16) = if let Some((open_line, open_byte)) =
                             find_opening_brace(&lines, line_idx, name_end_byte)
                         {
@@ -304,7 +403,7 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             }
 
             // 2.2 POSIX style: `func() { ... }` or `func () { ... }`
-            if pending_for_this_stmt.is_none()
+            if pending_kind.is_none()
                 && let Some(open_paren_idx) = trimmed.find('(')
             {
                 let name_part = trimmed[..open_paren_idx].trim_end();
@@ -364,20 +463,25 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             }
 
             // 3. Alias Declarations: `alias ll='ls -la'`, `alias -g G='| grep'`
-            let is_pending_alias =
-                matches!(pending_for_this_stmt, Some(PendingContinuation::Alias));
+            let is_pending_alias = matches!(pending_kind, Some(PendingContinuation::Alias));
             if is_pending_alias
-                || (pending_for_this_stmt.is_none()
+                || (pending_kind.is_none()
                     && (trimmed.starts_with("alias ")
                         || trimmed.starts_with("alias\t")
                         || trimmed == "alias"
                         || trimmed == "alias\\"))
             {
                 if is_last_stmt && has_line_continuation {
-                    next_pending = Some(PendingContinuation::Alias);
+                    next_pending = Some(PendingState {
+                        kind: PendingContinuation::Alias,
+                        boundary: continuation_boundary(
+                            line,
+                            !is_pending_alias && trimmed == "alias\\",
+                        ),
+                    });
                 }
                 let (after_alias, alias_offset) = if is_pending_alias {
-                    (trimmed, stmt_offset)
+                    (effective_trimmed, effective_offset)
                 } else if trimmed.starts_with("alias ") || trimmed.starts_with("alias\t") {
                     (&trimmed[5..], stmt_offset + 5)
                 } else {
@@ -443,32 +547,37 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             }
 
             // 4. Keyword Variable Declarations: `local`, `export`, `typeset`, etc.
-            let decl_match = match pending_for_this_stmt {
+            let decl_match = match pending_kind {
                 Some(PendingContinuation::Decl {
                     kw,
                     has_global_flag,
-                }) => Some((kw, has_global_flag, trimmed, stmt_offset)),
+                }) => Some((
+                    kw,
+                    has_global_flag,
+                    effective_trimmed,
+                    effective_offset,
+                    false,
+                )),
                 None => DECL_KEYWORDS.iter().copied().find_map(|kw| {
-                    if trimmed.starts_with(kw)
-                        && (trimmed[kw.len()..].starts_with(' ')
-                            || trimmed[kw.len()..].starts_with('\t')
-                            || trimmed.len() == kw.len()
-                            || trimmed[kw.len()..].starts_with('\\'))
-                    {
-                        Some((
-                            kw,
-                            kw == "export",
-                            &trimmed[kw.len()..],
-                            stmt_offset + kw.len(),
-                        ))
-                    } else {
-                        None
-                    }
+                    trimmed.strip_prefix(kw).and_then(|rest| {
+                        let is_glued = rest == "\\";
+                        if is_glued
+                            || rest.starts_with(' ')
+                            || rest.starts_with('\t')
+                            || rest.is_empty()
+                        {
+                            Some((kw, kw == "export", rest, stmt_offset + kw.len(), is_glued))
+                        } else {
+                            None
+                        }
+                    })
                 }),
                 Some(_) => None,
             };
 
-            if let Some((kw, initial_global_flag, after_kw_slice, kw_offset)) = decl_match {
+            if let Some((kw, initial_global_flag, after_kw_slice, kw_offset, is_glued_decl_kw)) =
+                decl_match
+            {
                 let mut has_global_flag = initial_global_flag;
                 let doc_comment = extract_preceding_comment_block(&lines, line_idx);
                 let tokens = split_declaration_tokens(after_kw_slice);
@@ -541,9 +650,12 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                     }
                 }
                 if is_last_stmt && has_line_continuation {
-                    next_pending = Some(PendingContinuation::Decl {
-                        kw,
-                        has_global_flag,
+                    next_pending = Some(PendingState {
+                        kind: PendingContinuation::Decl {
+                            kw,
+                            has_global_flag,
+                        },
+                        boundary: continuation_boundary(line, is_glued_decl_kw),
                     });
                 }
                 continue;
@@ -551,7 +663,7 @@ pub fn parse_document(text: &str) -> DocumentIndex {
 
             // 5. Loop Variables
             // 5.1 C-style for loop: `for (( VAR = 0; ... ))`
-            if pending_for_this_stmt.is_none()
+            if pending_kind.is_none()
                 && (trimmed.starts_with("for ((") || trimmed.starts_with("for(("))
             {
                 let after_for = if let Some(stripped) = trimmed.strip_prefix("for ((") {
@@ -625,19 +737,36 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             }
 
             // 5.2 `for VAR in ...`, `for VAR (...)`, `for VAR ; do`, `select VAR in ...`
-            let for_or_select_kind = match pending_for_this_stmt {
-                Some(PendingContinuation::ForOrSelect(loop_kind)) => Some((0, loop_kind)),
-                None if trimmed.starts_with("for ") || trimmed.starts_with("for\t") => {
-                    Some((4, VariableDeclKind::ForLoop))
+            let for_or_select_kind = match pending_kind {
+                Some(PendingContinuation::ForOrSelect(loop_kind)) => {
+                    Some((effective_trimmed, effective_offset, loop_kind, false))
+                }
+                None if trimmed.starts_with("for ") || trimmed.starts_with("for\t") => Some((
+                    &trimmed[4..],
+                    stmt_offset + 4,
+                    VariableDeclKind::ForLoop,
+                    false,
+                )),
+                None if trimmed == "for\\" => {
+                    Some(("", stmt_offset + 4, VariableDeclKind::ForLoop, true))
                 }
                 None if trimmed.starts_with("select ") || trimmed.starts_with("select\t") => {
-                    Some((7, VariableDeclKind::SelectLoop))
+                    Some((
+                        &trimmed[7..],
+                        stmt_offset + 7,
+                        VariableDeclKind::SelectLoop,
+                        false,
+                    ))
+                }
+                None if trimmed == "select\\" => {
+                    Some(("", stmt_offset + 7, VariableDeclKind::SelectLoop, true))
                 }
                 _ => None,
             };
 
-            if let Some((kw_len, loop_kind)) = for_or_select_kind {
-                let after_kw = &trimmed[kw_len..];
+            if let Some((after_kw, after_kw_offset, loop_kind, is_glued_loop_kw)) =
+                for_or_select_kind
+            {
                 let doc_comment = extract_preceding_comment_block(&lines, line_idx);
                 let mut reached_header_end = false;
                 for (word_offset, word) in split_words_with_offsets(after_kw) {
@@ -658,7 +787,7 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                         && !is_reserved_keyword(clean_word)
                     {
                         let name_start_byte =
-                            stmt_offset + kw_len + word_offset + word.find(clean_word).unwrap_or(0);
+                            after_kw_offset + word_offset + word.find(clean_word).unwrap_or(0);
                         let name_end_byte = name_start_byte + clean_word.len();
                         let sel_start_u16 = byte_to_utf16_col(line, name_start_byte);
                         let sel_end_u16 = byte_to_utf16_col(line, name_end_byte);
@@ -690,21 +819,29 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                     }
                 }
                 if is_last_stmt && has_line_continuation && !reached_header_end {
-                    next_pending = Some(PendingContinuation::ForOrSelect(loop_kind));
+                    next_pending = Some(PendingState {
+                        kind: PendingContinuation::ForOrSelect(loop_kind),
+                        boundary: continuation_boundary(line, is_glued_loop_kw),
+                    });
                 }
                 continue;
             }
 
             // 6. `read` statements: `read VAR`, `read -r line`, `while read ...`
-            let read_match = if matches!(pending_for_this_stmt, Some(PendingContinuation::Read)) {
-                Some((stmt_offset, trimmed))
+            let read_match = if matches!(pending_kind, Some(PendingContinuation::Read)) {
+                Some((effective_offset, effective_trimmed, false))
             } else {
-                find_read_command(trimmed)
-                    .map(|(read_start, after)| (stmt_offset + read_start + 5, after))
+                find_read_command(trimmed).map(|(read_start, after)| {
+                    let is_glued = &trimmed[read_start..] == "read\\";
+                    (stmt_offset + read_start + 5, after, is_glued)
+                })
             };
-            if let Some((read_kw_offset, after_read)) = read_match {
+            if let Some((read_kw_offset, after_read, is_glued_read_kw)) = read_match {
                 if is_last_stmt && has_line_continuation {
-                    next_pending = Some(PendingContinuation::Read);
+                    next_pending = Some(PendingState {
+                        kind: PendingContinuation::Read,
+                        boundary: continuation_boundary(line, is_glued_read_kw),
+                    });
                 }
                 let doc_comment = extract_preceding_comment_block(&lines, line_idx);
 
@@ -1814,6 +1951,631 @@ fn_a() {
         assert_eq!(source_local.sources.len(), 1);
         assert_eq!(source_local.sources[0].path, "local");
         assert!(source_local.variables.is_empty());
+    }
+
+    #[test]
+    fn test_parse_unspaced_and_glued_line_continuations() {
+        // Unspaced `for\` / `select\`
+        let for_sp = parse_document("for\\\n item in a; do echo $item; done\n");
+        assert_eq!(for_sp.variables.len(), 1);
+        assert_eq!(for_sp.variables[0].name, "item");
+        assert_eq!(for_sp.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            for_sp.variables[0].name_range,
+            Range::new(Position::new(1, 1), Position::new(1, 5))
+        );
+
+        let for_tab = parse_document("for\\\n\titem in a; do echo $item; done\n");
+        assert_eq!(for_tab.variables.len(), 1);
+        assert_eq!(for_tab.variables[0].name, "item");
+        assert_eq!(for_tab.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            for_tab.variables[0].name_range,
+            Range::new(Position::new(1, 1), Position::new(1, 5))
+        );
+
+        let for_crlf = parse_document("for\\\r\n item in a\r\n");
+        assert_eq!(for_crlf.variables.len(), 1);
+        assert_eq!(for_crlf.variables[0].name, "item");
+        assert_eq!(for_crlf.variables[0].kind, VariableDeclKind::ForLoop);
+
+        assert!(
+            parse_document("for\\\nitem in a; do echo $item; done\n")
+                .variables
+                .is_empty()
+        );
+
+        let for_mh_sp = parse_document("for\\\n\\\n item in a; do echo $item; done\n");
+        assert_eq!(for_mh_sp.variables.len(), 1);
+        assert_eq!(for_mh_sp.variables[0].name, "item");
+        assert_eq!(for_mh_sp.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            for_mh_sp.variables[0].name_range,
+            Range::new(Position::new(2, 1), Position::new(2, 5))
+        );
+
+        assert!(
+            parse_document("for\\\n\\\nitem in a; do echo $item; done\n")
+                .variables
+                .is_empty()
+        );
+
+        let for_mh_sep = parse_document("for\\\n \\\nitem in a; do echo $item; done\n");
+        assert_eq!(for_mh_sep.variables.len(), 1);
+        assert_eq!(for_mh_sep.variables[0].name, "item");
+        assert_eq!(for_mh_sep.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            for_mh_sep.variables[0].name_range,
+            Range::new(Position::new(2, 0), Position::new(2, 4))
+        );
+
+        let select_sp = parse_document("select\\\n choice in a b; do break; done\n");
+        assert_eq!(select_sp.variables.len(), 1);
+        assert_eq!(select_sp.variables[0].name, "choice");
+        assert_eq!(select_sp.variables[0].kind, VariableDeclKind::SelectLoop);
+        assert_eq!(
+            select_sp.variables[0].name_range,
+            Range::new(Position::new(1, 1), Position::new(1, 7))
+        );
+
+        assert!(
+            parse_document("select\\\nchoice in a b; do break; done\n")
+                .variables
+                .is_empty()
+        );
+
+        // Unspaced `read\` / `while read\` and glued flags/tokens
+        let read_sp = parse_document("read\\\n x\n");
+        assert_eq!(read_sp.variables.len(), 1);
+        assert_eq!(read_sp.variables[0].name, "x");
+        assert_eq!(read_sp.variables[0].kind, VariableDeclKind::Read);
+        assert_eq!(
+            read_sp.variables[0].name_range,
+            Range::new(Position::new(1, 1), Position::new(1, 2))
+        );
+
+        assert!(parse_document("read\\\nx\n").variables.is_empty());
+
+        let read_mh_sp = parse_document("read\\\n\\\n x\n");
+        assert_eq!(read_mh_sp.variables.len(), 1);
+        assert_eq!(read_mh_sp.variables[0].name, "x");
+        assert_eq!(read_mh_sp.variables[0].kind, VariableDeclKind::Read);
+
+        assert!(parse_document("read\\\n\\\nx\n").variables.is_empty());
+
+        let while_read_sp = parse_document("while read\\\n x; do\n  :\ndone\n");
+        assert_eq!(while_read_sp.variables.len(), 1);
+        assert_eq!(while_read_sp.variables[0].name, "x");
+        assert_eq!(while_read_sp.variables[0].kind, VariableDeclKind::Read);
+
+        assert!(
+            parse_document("while read\\\nx; do\n  :\ndone\n")
+                .variables
+                .is_empty()
+        );
+
+        let read_flag_sp = parse_document("read -r\\\n x\n");
+        assert_eq!(read_flag_sp.variables.len(), 1);
+        assert_eq!(read_flag_sp.variables[0].name, "x");
+        assert_eq!(read_flag_sp.variables[0].kind, VariableDeclKind::Read);
+
+        assert!(parse_document("read -r\\\nx\n").variables.is_empty());
+
+        let read_glued_var = parse_document("read a\\\nb c\n");
+        let rgv_names: Vec<&str> = read_glued_var
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(rgv_names, vec!["a", "c"]);
+        assert_eq!(read_glued_var.variables[0].kind, VariableDeclKind::Read);
+        assert_eq!(read_glued_var.variables[1].kind, VariableDeclKind::Read);
+        assert_eq!(
+            read_glued_var.variables[1].name_range,
+            Range::new(Position::new(1, 2), Position::new(1, 3))
+        );
+
+        // Unspaced `source\` / `.\` / `alias\` / `DECL_KEYWORDS` and glued token continuations
+        let src_sp = parse_document("source\\\n /dev/null\n");
+        assert_eq!(
+            src_sp
+                .sources
+                .iter()
+                .map(|s| s.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/dev/null"]
+        );
+        assert!(parse_document("source\\\n/dev/null\n").sources.is_empty());
+
+        let dot_sp = parse_document(".\\\n /dev/null\n");
+        assert_eq!(
+            dot_sp
+                .sources
+                .iter()
+                .map(|s| s.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/dev/null"]
+        );
+        assert!(parse_document(".\\\n/dev/null\n").sources.is_empty());
+
+        let src_mh_sp = parse_document("source\\\n\\\n /dev/null\n");
+        assert_eq!(
+            src_mh_sp
+                .sources
+                .iter()
+                .map(|s| s.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/dev/null"]
+        );
+
+        let alias_sp = parse_document("alias\\\n foo='bar'\n");
+        assert_eq!(
+            alias_sp
+                .aliases
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["foo"]
+        );
+        let alias_glued = parse_document("alias\\\nfoo='bar'\n");
+        assert!(alias_glued.aliases.is_empty());
+        assert!(alias_glued.variables.is_empty());
+
+        let alias_val_glued = parse_document("alias a=1\\\nb=2\n");
+        assert_eq!(
+            alias_val_glued
+                .aliases
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a"]
+        );
+
+        let alias_val_sp = parse_document("alias a=1\\\n b=2\n");
+        assert_eq!(
+            alias_val_sp
+                .aliases
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+
+        let local_sp = parse_document("fn_l() {\n  local\\\n    a=1\n}\n");
+        assert_eq!(local_sp.variables.len(), 1);
+        assert_eq!(local_sp.variables[0].name, "a");
+        assert_eq!(
+            local_sp.variables[0].kind,
+            VariableDeclKind::Keyword("local")
+        );
+        assert!(local_sp.variables[0].is_function_local);
+
+        let local_glued = parse_document("local\\\na=1; b=2\n");
+        assert_eq!(local_glued.variables.len(), 1);
+        assert_eq!(local_glued.variables[0].name, "b");
+        assert_eq!(local_glued.variables[0].kind, VariableDeclKind::Direct);
+
+        assert!(parse_document("local\\foo=1\n").variables.is_empty());
+
+        let typeset_g_sp = parse_document("fn_tg() {\n  typeset -g\\\n    a=1\n}\n");
+        assert_eq!(typeset_g_sp.variables.len(), 1);
+        assert_eq!(typeset_g_sp.variables[0].name, "a");
+        assert_eq!(
+            typeset_g_sp.variables[0].kind,
+            VariableDeclKind::Keyword("typeset")
+        );
+        assert!(!typeset_g_sp.variables[0].is_function_local);
+
+        assert!(
+            parse_document("fn_tgn() {\n  typeset -g\\\na=1\n}\n")
+                .variables
+                .is_empty()
+        );
+
+        let local_glued_val = parse_document("fn_gv() {\n  local a=1\\\nb=2 c=3\n}\n");
+        let lgv_names: Vec<&str> = local_glued_val
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(lgv_names, vec!["a", "c"]);
+        assert!(
+            local_glued_val
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+        assert_eq!(
+            local_glued_val.variables[1].name_range,
+            Range::new(Position::new(2, 4), Position::new(2, 5))
+        );
+
+        let local_glued_mh = parse_document("fn_gmh() {\n  local a=1\\\n\\\n b=2\n}\n");
+        let lgmh_names: Vec<&str> = local_glued_mh
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(lgmh_names, vec!["a", "b"]);
+        assert!(
+            local_glued_mh
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+
+        let local_eq_glued = parse_document("fn_gval() {\n  local a=\\\n1 b=2\n}\n");
+        let lgev_names: Vec<&str> = local_eq_glued
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(lgev_names, vec!["a", "b"]);
+        assert!(
+            local_eq_glued
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local"))
+        );
+    }
+
+    #[test]
+    fn test_parse_function_multihop_and_unspaced_continuations() {
+        let fn_flag_mh = parse_document("function \\\n  -T \\\n  myfn {\n  echo hi\n}\n");
+        assert_eq!(fn_flag_mh.functions.len(), 1);
+        assert_eq!(fn_flag_mh.functions[0].name, "myfn");
+        assert_eq!(
+            fn_flag_mh.functions[0].name_range,
+            Range::new(Position::new(2, 2), Position::new(2, 6))
+        );
+
+        let fn_bare_mh = parse_document("function \\\n  \\\n  myfn {\n  echo hi\n}\n");
+        assert_eq!(fn_bare_mh.functions.len(), 1);
+        assert_eq!(fn_bare_mh.functions[0].name, "myfn");
+        assert_eq!(
+            fn_bare_mh.functions[0].name_range,
+            Range::new(Position::new(2, 2), Position::new(2, 6))
+        );
+
+        let fn_two_flags =
+            parse_document("function \\\n  -u \\\n  -z \\\n  myfn {\n  echo hi\n}\n");
+        assert_eq!(fn_two_flags.functions.len(), 1);
+        assert_eq!(fn_two_flags.functions[0].name, "myfn");
+
+        let fn_unspaced_sp = parse_document("function\\\n myfn {\n  echo hi\n}\n");
+        assert_eq!(fn_unspaced_sp.functions.len(), 1);
+        assert_eq!(fn_unspaced_sp.functions[0].name, "myfn");
+        assert_eq!(
+            fn_unspaced_sp.functions[0].name_range,
+            Range::new(Position::new(1, 1), Position::new(1, 5))
+        );
+
+        assert!(
+            parse_document("function\\\nmyfn {\n  echo hi\n}\n")
+                .functions
+                .is_empty()
+        );
+
+        let fn_unspaced_mh_sp = parse_document("function\\\n\\\n myfn {\n  echo hi\n}\n");
+        assert_eq!(fn_unspaced_mh_sp.functions.len(), 1);
+        assert_eq!(fn_unspaced_mh_sp.functions[0].name, "myfn");
+
+        assert!(
+            parse_document("function\\\n\\\nmyfn {\n  echo hi\n}\n")
+                .functions
+                .is_empty()
+        );
+
+        let fn_flag_unspaced_sp = parse_document("function -T\\\n myfn {\n  echo hi\n}\n");
+        assert_eq!(fn_flag_unspaced_sp.functions.len(), 1);
+        assert_eq!(fn_flag_unspaced_sp.functions[0].name, "myfn");
+
+        assert!(
+            parse_document("function -T\\\nmyfn {\n  echo hi\n}\n")
+                .functions
+                .is_empty()
+        );
+
+        let fn_mh_flag_unspaced_sp =
+            parse_document("function \\\n  -T\\\n  myfn {\n  echo hi\n}\n");
+        assert_eq!(fn_mh_flag_unspaced_sp.functions.len(), 1);
+        assert_eq!(fn_mh_flag_unspaced_sp.functions[0].name, "myfn");
+
+        assert!(
+            parse_document("function \\\n  -T\\\nmyfn {\n  echo hi\n}\n")
+                .functions
+                .is_empty()
+        );
+
+        assert!(
+            parse_document("function \\\n  (bad) \\\n  not_a_func {\n  echo hi\n}\n")
+                .functions
+                .is_empty()
+        );
+
+        let fn_name_then_brace = parse_document("function \\\n  myfn \\\n  {\n  echo hi\n}\n");
+        assert_eq!(fn_name_then_brace.functions.len(), 1);
+        assert_eq!(fn_name_then_brace.functions[0].name, "myfn");
+    }
+
+    #[test]
+    fn test_parse_glued_continuation_quotes_escapes_arrays_and_hash() {
+        let fn_dq = parse_document("fn_dq() {\n  local a=1\\\n\"foo b=2\" c=3\n}\n");
+        assert_eq!(
+            fn_dq
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert!(
+            fn_dq
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+        assert_eq!(
+            fn_dq.variables[1].name_range,
+            Range::new(Position::new(2, 10), Position::new(2, 11))
+        );
+
+        let fn_sq = parse_document("fn_sq() {\n  local a=1\\\n'foo b=2' c=3\n}\n");
+        assert_eq!(
+            fn_sq
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert!(
+            fn_sq
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+
+        let fn_ac = parse_document("fn_ac() {\n  local a=1\\\n$'foo\\' b=2' c=3\n}\n");
+        assert_eq!(
+            fn_ac
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert!(
+            fn_ac
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+
+        let fn_esc = parse_document("fn_esc() {\n  local a=1\\\nfoo\\ b=2 c=3\n}\n");
+        assert_eq!(
+            fn_esc
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert!(
+            fn_esc
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+
+        let fn_arr = parse_document("fn_arr() {\n  local a=\\\n(foo b=2) c=3\n}\n");
+        assert_eq!(
+            fn_arr
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert!(
+            fn_arr
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+
+        let fn_sub = parse_document("fn_sub() {\n  local a=1\\\n$(echo b=2) c=3\n}\n");
+        assert_eq!(
+            fn_sub
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert!(
+            fn_sub
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+
+        let fn_dqsub =
+            parse_document("fn_dqsub() {\n  local a=1\\\n\"$(echo \"a b=2\")\" c=3\n}\n");
+        assert_eq!(
+            fn_dqsub
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert!(
+            fn_dqsub
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+
+        let fn_param = parse_document("fn_param() {\n  local a=1\\\n${x:-b=2 c} d=4\n}\n");
+        assert_eq!(
+            fn_param
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "d"]
+        );
+        assert!(
+            fn_param
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+
+        let fn_unclosed = parse_document("fn_unclosed() {\n  local a=1\\\n\"foo b=2\n}\n");
+        assert_eq!(
+            fn_unclosed
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a"]
+        );
+
+        let alias_dq = parse_document("alias a=1\\\n\"foo b=2\" c=3\n");
+        assert_eq!(
+            alias_dq
+                .aliases
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+
+        let alias_esc = parse_document("alias a=1\\\nfoo\\ b=2 c=3\n");
+        assert_eq!(
+            alias_esc
+                .aliases
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+
+        let read_esc = parse_document("read a\\\nfoo\\ b c\n");
+        assert_eq!(
+            read_esc
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        assert!(
+            read_esc
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Read)
+        );
+
+        // Leading `#` on glued continuations attaches mid-word instead of starting a comment.
+        let fn_hash = parse_document("fn_hash() {\n  local a=1\\\n#foo b=2\n}\n");
+        assert_eq!(
+            fn_hash
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert!(
+            fn_hash
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+        assert_eq!(
+            fn_hash.variables[1].name_range,
+            Range::new(Position::new(2, 5), Position::new(2, 6))
+        );
+
+        let fn_hash_cont = parse_document("fn_hash_cont() {\n  local a=1\\\n#foo\\\n b=2\n}\n");
+        assert_eq!(
+            fn_hash_cont
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert!(
+            fn_hash_cont
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Keyword("local") && v.is_function_local)
+        );
+
+        let fn_hash_comment =
+            parse_document("fn_hash_comment() {\n  local a=1\\\n#foo # comment \\\n b=2\n}\n");
+        assert_eq!(
+            fn_hash_comment
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            fn_hash_comment.variables[0].kind,
+            VariableDeclKind::Keyword("local")
+        );
+        assert!(fn_hash_comment.variables[0].is_function_local);
+        assert_eq!(fn_hash_comment.variables[1].kind, VariableDeclKind::Direct);
+        assert!(!fn_hash_comment.variables[1].is_function_local);
+
+        let fn_hash_semi = parse_document("fn_hash_semi() {\n  local a=1\\\n#foo; b=2\n}\n");
+        assert_eq!(
+            fn_hash_semi
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            fn_hash_semi.variables[0].kind,
+            VariableDeclKind::Keyword("local")
+        );
+        assert!(fn_hash_semi.variables[0].is_function_local);
+        assert_eq!(fn_hash_semi.variables[1].kind, VariableDeclKind::Direct);
+        assert!(!fn_hash_semi.variables[1].is_function_local);
+
+        let fn_kw_hash_semi = parse_document("fn_kw_hash_semi() {\n  local\\\n#foo; b=2\n}\n");
+        assert_eq!(fn_kw_hash_semi.variables.len(), 1);
+        assert_eq!(fn_kw_hash_semi.variables[0].name, "b");
+        assert_eq!(fn_kw_hash_semi.variables[0].kind, VariableDeclKind::Direct);
+        assert!(!fn_kw_hash_semi.variables[0].is_function_local);
+
+        let fn_sep_hash = parse_document("fn_sep_hash() {\n  local a=1 \\\n#foo b=2\n}\n");
+        assert_eq!(
+            fn_sep_hash
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a"]
+        );
+
+        let alias_hash = parse_document("alias a=1\\\n#foo b=2\n");
+        assert_eq!(
+            alias_hash
+                .aliases
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
     }
 
     #[test]

@@ -225,6 +225,17 @@ enum ShellQuoteMode {
 /// `$(...)`, and unmatched/nested double quotes inside `"${...}"` are not fully modeled
 /// without a full Zsh grammar parser.
 pub fn ends_with_line_continuation(line: &str) -> bool {
+    ends_with_line_continuation_inner(line, true)
+}
+
+/// Variant of [`ends_with_line_continuation`] for a line glued directly onto the
+/// preceding line's unspaced trailing backslash (so a leading `#` continues the
+/// previous word instead of starting a comment).
+pub(crate) fn ends_with_line_continuation_mid_word(line: &str) -> bool {
+    ends_with_line_continuation_inner(line, false)
+}
+
+fn ends_with_line_continuation_inner(line: &str, mut can_start_comment: bool) -> bool {
     let line = line.strip_suffix('\r').unwrap_or(line);
     if !line.ends_with('\\') {
         return false;
@@ -238,7 +249,6 @@ pub fn ends_with_line_continuation(line: &str) -> bool {
     let mut cmd_sub_depth: u8 = 0;
     let mut restore_double_stack: u16 = 0;
     let mut paren_frame_stack: u16 = 0;
-    let mut can_start_comment = true;
 
     while i < len {
         let b = bytes[i];
@@ -563,6 +573,17 @@ fn is_command_block_brace(bytes: &[u8], stmt_start: usize, i: usize, prev_escape
 /// as well as standalone command block braces `{` and `}`, while respecting single quotes,
 /// double quotes, backticks, parentheses, and parameter expansions (`${...}`).
 pub fn split_line_statements(line: &str) -> Vec<StatementSpan<'_>> {
+    split_line_statements_inner(line, false)
+}
+
+/// Variant of [`split_line_statements`] for a line glued directly onto the
+/// preceding line's unspaced trailing backslash (so a leading `#` continues the
+/// previous word instead of starting a comment).
+pub(crate) fn split_line_statements_mid_word(line: &str) -> Vec<StatementSpan<'_>> {
+    split_line_statements_inner(line, true)
+}
+
+fn split_line_statements_inner(line: &str, starts_mid_word: bool) -> Vec<StatementSpan<'_>> {
     let mut statements = Vec::new();
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -605,12 +626,13 @@ pub fn split_line_statements(line: &str) -> Vec<StatementSpan<'_>> {
             param_brace_depth -= 1;
         } else if paren_depth == 0 && param_brace_depth == 0 {
             if b == b'#' {
-                let is_comment_start = i == 0
-                    || bytes[i - 1].is_ascii_whitespace()
-                    || matches!(
-                        bytes[i - 1],
-                        b';' | b'&' | b'|' | b'(' | b')' | b'`' | b'{' | b'}'
-                    );
+                let is_comment_start = (i == 0 && !starts_mid_word)
+                    || (i > 0
+                        && (bytes[i - 1].is_ascii_whitespace()
+                            || matches!(
+                                bytes[i - 1],
+                                b';' | b'&' | b'|' | b'(' | b')' | b'`' | b'{' | b'}'
+                            )));
                 if is_comment_start {
                     // Comment starts; capture current statement and stop for the line
                     let candidate = &line[stmt_start..i];
@@ -664,6 +686,130 @@ pub fn split_line_statements(line: &str) -> Vec<StatementSpan<'_>> {
     }
 
     statements
+}
+
+/// Returns the byte length of the leading shell word in `input`, stopping at the first
+/// unquoted ASCII space or tab outside quotes, escapes, parentheses, `${...}` parameter
+/// expansions, and nested `$(...)` command substitutions (returns `input.len()` on
+/// unclosed constructs or command-substitution depth overflow).
+pub(crate) fn skip_leading_shell_word(input: &str) -> usize {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut quote = ShellQuoteMode::None;
+    let mut paren_depth: usize = 0;
+    let mut param_brace_depth: usize = 0;
+    let mut cmd_sub_depth: u8 = 0;
+    let mut restore_double_stack: u16 = 0;
+    let mut paren_frame_stack: u16 = 0;
+
+    while i < len {
+        let b = bytes[i];
+
+        if b == b'\\' && quote != ShellQuoteMode::Single && i + 1 < len {
+            i += 2;
+            continue;
+        }
+
+        match quote {
+            ShellQuoteMode::Single | ShellQuoteMode::AnsiC => {
+                if b == b'\'' {
+                    quote = ShellQuoteMode::None;
+                }
+            }
+            ShellQuoteMode::Double => match b {
+                b'"' => quote = ShellQuoteMode::None,
+                b'`' => quote = ShellQuoteMode::DoubleBacktick,
+                b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                    if !push_cmd_sub_frame(
+                        &mut cmd_sub_depth,
+                        &mut restore_double_stack,
+                        &mut paren_frame_stack,
+                        true,
+                        false,
+                    ) {
+                        return len;
+                    }
+                    quote = ShellQuoteMode::None;
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            },
+            ShellQuoteMode::Backtick => {
+                if b == b'`' {
+                    quote = ShellQuoteMode::None;
+                }
+            }
+            ShellQuoteMode::DoubleBacktick => {
+                if b == b'`' {
+                    quote = ShellQuoteMode::Double;
+                }
+            }
+            ShellQuoteMode::None => match b {
+                b'\'' => quote = ShellQuoteMode::Single,
+                b'"' => quote = ShellQuoteMode::Double,
+                b'`' => quote = ShellQuoteMode::Backtick,
+                b'$' if i + 1 < len && bytes[i + 1] == b'\'' => {
+                    quote = ShellQuoteMode::AnsiC;
+                    i += 2;
+                    continue;
+                }
+                b'$' if i + 1 < len && bytes[i + 1] == b'{' => {
+                    param_brace_depth += 1;
+                    i += 2;
+                    continue;
+                }
+                b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                    if !push_cmd_sub_frame(
+                        &mut cmd_sub_depth,
+                        &mut restore_double_stack,
+                        &mut paren_frame_stack,
+                        false,
+                        false,
+                    ) {
+                        return len;
+                    }
+                    i += 2;
+                    continue;
+                }
+                b'(' if cmd_sub_depth > 0 => {
+                    if !push_cmd_sub_frame(
+                        &mut cmd_sub_depth,
+                        &mut restore_double_stack,
+                        &mut paren_frame_stack,
+                        false,
+                        true,
+                    ) {
+                        return len;
+                    }
+                }
+                b'(' => paren_depth += 1,
+                b')' if cmd_sub_depth > 0 => {
+                    let was_double = (restore_double_stack & 1) != 0;
+                    restore_double_stack >>= 1;
+                    paren_frame_stack >>= 1;
+                    cmd_sub_depth -= 1;
+                    if was_double {
+                        quote = ShellQuoteMode::Double;
+                    }
+                }
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'{' if param_brace_depth > 0 => param_brace_depth += 1,
+                b'}' => param_brace_depth = param_brace_depth.saturating_sub(1),
+                b' ' | b'\t'
+                    if paren_depth == 0 && param_brace_depth == 0 && cmd_sub_depth == 0 =>
+                {
+                    return i;
+                }
+                _ => {}
+            },
+        }
+
+        i += 1;
+    }
+
+    len
 }
 
 /// Splits tokens in a declaration statement (`local`, `export`, `typeset`, etc.)
@@ -723,9 +869,10 @@ pub fn split_declaration_tokens(input: &str) -> Vec<DeclarationToken<'_>> {
     tokens
 }
 
-/// Extracts a `read` command from a statement (supporting `while read ...`, `IFS= read ...`, etc.).
+/// Extracts a `read` command from a statement (supporting `while read ...`, `IFS= read ...`,
+/// and unspaced trailing line continuations such as `read\` and `while read\`).
 pub fn find_read_command(stmt_text: &str) -> Option<(usize, &str)> {
-    if stmt_text.starts_with("read ") || stmt_text.starts_with("read\t") {
+    if stmt_text.starts_with("read ") || stmt_text.starts_with("read\t") || stmt_text == "read\\" {
         return Some((0, &stmt_text[5..]));
     }
 
@@ -735,6 +882,14 @@ pub fn find_read_command(stmt_text: &str) -> Option<(usize, &str)> {
             let read_start = pos + 1;
             return Some((read_start, &stmt_text[read_start + 5..]));
         }
+    }
+
+    if let Some(prefix) = stmt_text
+        .strip_suffix(" read\\")
+        .or_else(|| stmt_text.strip_suffix("\tread\\"))
+    {
+        let read_start = prefix.len() + 1;
+        return Some((read_start, &stmt_text[read_start + 5..]));
     }
 
     None
@@ -1972,6 +2127,103 @@ mod tests {
             assert!(
                 !ends_with_line_continuation(&deep),
                 "expected depth overflow guard to return false for {deep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_read_command() {
+        for (input, expected) in [
+            ("read x", Some((0, "x"))),
+            ("read\tx", Some((0, "x"))),
+            ("read\\", Some((0, ""))),
+            ("while read x", Some((6, "x"))),
+            ("while\tread x", Some((6, "x"))),
+            ("while read\tx", Some((6, "x"))),
+            ("while\tread\tx", Some((6, "x"))),
+            ("while read\\", Some((6, ""))),
+            ("while\tread\\", Some((6, ""))),
+            ("IFS= read\\", Some((5, ""))),
+            ("read x read\\", Some((0, "x read\\"))),
+            ("read\\x", None),
+            ("myread\\", None),
+            ("echo hi", None),
+        ] {
+            assert_eq!(
+                find_read_command(input),
+                expected,
+                "unexpected find_read_command result for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ends_with_line_continuation_mid_word() {
+        assert!(ends_with_line_continuation_mid_word("#foo\\"));
+        assert!(ends_with_line_continuation_mid_word("#foo bar \\"));
+        assert!(!ends_with_line_continuation_mid_word("#foo # comment \\"));
+        assert!(!ends_with_line_continuation_mid_word("#foo"));
+        assert!(!ends_with_line_continuation("#foo\\"));
+    }
+
+    #[test]
+    fn test_split_line_statements_mid_word() {
+        let mid = split_line_statements_mid_word("#foo b=2; c=3");
+        assert_eq!(
+            mid.iter()
+                .map(|s| (s.start_byte, s.text))
+                .collect::<Vec<_>>(),
+            vec![(0, "#foo b=2"), (9, " c=3")]
+        );
+        let mid_comment = split_line_statements_mid_word("#foo # comment");
+        assert_eq!(
+            mid_comment
+                .iter()
+                .map(|s| (s.start_byte, s.text))
+                .collect::<Vec<_>>(),
+            vec![(0, "#foo ")]
+        );
+        assert!(split_line_statements("#foo b=2").is_empty());
+    }
+
+    #[test]
+    fn test_skip_leading_shell_word() {
+        for (input, expected_prefix) in [
+            ("", ""),
+            ("foo b=2", "foo"),
+            ("foo\tb=2", "foo"),
+            ("\"foo b=2\" c=3", "\"foo b=2\""),
+            ("'foo b=2' c=3", "'foo b=2'"),
+            ("$'foo\\' b=2' c=3", "$'foo\\' b=2'"),
+            ("`echo a b=2` c=3", "`echo a b=2`"),
+            ("\"`echo \"a b=2\"`\" c=3", "\"`echo \"a b=2\"`\""),
+            ("\"$(echo \"a b=2\")\" c=3", "\"$(echo \"a b=2\")\""),
+            ("$( (echo a) ) c=3", "$( (echo a) )"),
+            ("(foo b=2) c=3", "(foo b=2)"),
+            ("${x:-{a b}} d=4", "${x:-{a b}}"),
+            ("foo\\ b=2 c=3", "foo\\ b=2"),
+            ("foo\\あ b=2", "foo\\あ"),
+            ("#foo b=2", "#foo"),
+            ("\"foo b=2", "\"foo b=2"),
+        ] {
+            let len = skip_leading_shell_word(input);
+            assert_eq!(
+                &input[..len],
+                expected_prefix,
+                "unexpected leading shell word for {input:?}"
+            );
+        }
+
+        // Guard against command-substitution depth stack overflow at all 3 push sites.
+        for deep in [
+            format!("{} x", "\"$(".repeat(17)),
+            format!("{} x", "$(".repeat(17)),
+            format!("$( {} x", "(".repeat(16)),
+        ] {
+            assert_eq!(
+                skip_leading_shell_word(&deep),
+                deep.len(),
+                "expected depth overflow guard to consume entire input for {deep:?}"
             );
         }
     }
