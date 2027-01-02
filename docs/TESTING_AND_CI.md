@@ -1,118 +1,42 @@
 # Testing, Benchmarks & CI Pipelines
 
-This document describes the test suites, performance benchmarks, local pre-commit quality gate, and GitHub Actions CI workflows for `zshcs`.
+This document describes the verification layout, placement conventions, design rationale, and CI required-check policy for `zshcs`. For exact commands, flags, coverage thresholds, version pins, timeouts, schedules, and runner matrices, refer to `.githooks/pre-commit`, `.github/workflows/`, `.octocov.yml`, and `AGENTS.md`.
 
 ---
 
-## 1. Verification Architecture
+## 1. Test & Verification Layout
 
-```mermaid
-flowchart LR
-    subgraph PreCommit ["Local Pre-Commit Hook (.githooks/pre-commit)"]
-        NIX_REEXEC["nix develop auto-reexec (when nix is present)"]
-        FMT["nix fmt -- --fail-on-change / cargo fmt --check"]
-        CLIPPY["cargo clippy --no-deps --all-targets -- -D warnings"]
-        BUILD["cargo build"]
-        TEST["cargo test --all-targets (includes tests/zsh/run_tests.zsh)"]
-        NIX_REEXEC --> FMT --> CLIPPY --> BUILD --> TEST
-    end
-
-    subgraph GitHubCI ["GitHub Actions (.github/workflows/)"]
-        RUST_CI["ci.yml: Ubuntu (required) / macOS (optional) matrix + cargo-llvm-cov + Octocov (>=85%)"]
-        KANI_DEEP["kani-deep.yml: Kani Tier 2 deep proofs (weekly schedule + manual dispatch)"]
-        KANI_FAST["kani-fast.yml: Kani Tier 1 fast proofs (ubuntu-latest, required)"]
-        NIX_CI["nix.yml: nix fmt, nix flake check, devShell & nix-build matrix (ubuntu-latest required)"]
-        NIX_DIFF["nix-diff.yml: PR derivation diff comments"]
-        LOCKFILE["verify-lockfile.yml: github/gh-actions-lock verify action"]
-    end
-
-    TEST --> GitHubCI
-```
+- **Rust Unit Tests (`src/`)**: Co-located `#[cfg(test)]` modules test internal logic close to its implementation. Shared `#[cfg(test)]` synchronization helpers (e.g., `EnvLock` for tests inspecting or mutating process environment variables) live in `src/test_utils.rs`.
+- **Integration & Stress Tests (`tests/`)**: Black-box LSP, CLI, `doctor`, logging, and concurrency/fuzz tests live under `tests/`, sharing harness helpers in `tests/common/`.
+- **Zsh Script Harness (`tests/zsh/run_tests.zsh`)**: Exercises `bin/capture.zsh` and `bin/zptyrc.zsh` directly (including `compadd` interception and `zpty` queries). It is invoked from `tests/completion_test.rs` during `cargo test` rather than as a separate CI or hook step.
+- **Benchmarks (`benches/`)**: Criterion microbenchmarks (`cargo bench`) track hot-path parsing, classification, UTF-16 offset conversion, and incremental edit throughput.
+- **Kani Formal Verification**:
+  - **Placement & Isolation**: Proof harnesses live in `#[cfg(kani)] mod kani_proofs` at the bottom of target modules, with shared symbolic input helpers (such as `with_any_utf8`) in `src/kani_utils.rs`. Gating all proof code behind `#[cfg(kani)]` prevents affecting `cargo-llvm-cov` / `octocov`, `cargo test`, or `nix build`.
+  - **Tier Classification & Naming**:
+    - **Tier 1 (`kani_fast_`)**: Required PR gate. Use for tightly bounded, fast proofs (single-line or small input/unwind bounds) that verify core safety (panic freedom, UTF-8/slice boundaries, overflow safety) and essential unit invariants well within the PR per-harness timeout budget so warm PR CI stays fast.
+    - **Tier 2 (`kani_deep_`)**: Scheduled and manual deep verification. Use for heavier state-space proofs—such as multi-line state transitions, wider input/unwind bounds, or multi-stage pipeline compositions—that would slow down PR feedback or exceed Tier 1's per-harness timeout budget.
+  - **Local Execution**: See `AGENTS.md` (*Kani Formal Verification Guidelines*) for current `cargo-kani` commands. Pass `-Z concrete-playback --concrete-playback=print` with `--harness <name>` to emit a reproducing unit test on failure.
+  - **Why Excluded from Pre-commit & Nix**: `cargo-kani setup` downloads prebuilt CBMC/toolchain bundles over the network (incompatible with Nix's offline build sandbox) and adds too much latency for every commit.
 
 ---
 
-## 2. Test Suites & Benchmarks
+## 2. Local Pre-Commit Hook (`.githooks/pre-commit`)
 
-### 2.1 Rust Unit & Integration Tests
+Enable once per clone with `git config core.hooksPath .githooks`.
 
-- **In-Module Unit Tests (`src/`)**: `#[cfg(test)]` modules inside `analysis/`, `runtime/`, `lsp/`, `cli.rs`, `config.rs`, `doctor.rs`, `document.rs`, `error.rs`, and `logging.rs` verify parser edge cases, scoping rules, UTF-16 offset math, daemon timeouts, and error conversions. Shared `#[cfg(test)]` synchronization helpers (such as `EnvLock` for unit tests that read or mutate process environment variables) live in `src/test_utils.rs`.
-- **Integration Test Suites (`tests/`)**:
-  - `tests/cli_test.rs`: CLI argument parsing (`--stdio`, `--help`, `--version`, `doctor`) and process lifecycle over stdio.
-  - `tests/completion_test.rs`: End-to-end LSP completion, `completionItem/resolve` (builtins, reserved words, and `man` caching), working directory switching, crash recovery, timeout handling, and Zsh script unit test execution.
-  - `tests/definition_test.rs`: `textDocument/definition` opt-in, dynamic toggling, functions, aliases, scoped variables, `source`/`.` jumps, and cross-file resolution.
-  - `tests/diagnostics_test.rs`: `zsh -n` syntax diagnostics opt-in, dynamic toggling, debouncing, error clearing, and buffer close cleanup.
-  - `tests/doctor_test.rs`: `zshcs doctor` prerequisite checks, mock failure paths, report rendering, and exit codes.
-  - `tests/hover_test.rs`: `textDocument/hover` opt-in, builtin/reserved word docs, local/sourced symbol docstrings, and `man` fallback.
-  - `tests/logging_test.rs`: `tracing` subscriber setup, `stderr` routing, `stdout` isolation, and `ZSHCS_LOG` / `RUST_LOG` filtering.
-  - `tests/server_test.rs`: `initialize` capabilities, incremental document sync, version monotonicity, invalid range rollback, and `zshcs/getDocumentContent`.
-  - `tests/stress_test.rs`: High-concurrency clients, concurrent `completionItem/resolve` load, large candidate batches, channel saturation, and deterministic PRNG fuzzing.
-  - `tests/symbols_test.rs`: `textDocument/documentSymbol` opt-in, hierarchical nesting of functions, variables, and aliases.
-
-### 2.2 Zsh Script Unit Test Harness (`tests/zsh/run_tests.zsh`)
-
-`tests/zsh/run_tests.zsh` tests `bin/capture.zsh` and `bin/zptyrc.zsh` directly (syntax checks with `zsh -n`, `zsh/zpty` and `zsh/zutil` module loading, isolated cache directories, `_zshcs_chdir`, `compadd` delegation/interception/affixes, and end-to-end PTY queries).
-
-It is executed as part of `tests/completion_test.rs` during `cargo test` rather than as a separate CI or pre-commit step.
-
-### 2.3 Performance Benchmarks (`benches/parser_benchmark.rs`)
-
-Criterion benchmarks (`cargo bench`) measure throughput and latency for:
-
-- `parse_candidate_line` (single-line variants and 1,000-candidate batches)
-- `infer_completion_kind`
-- `position_to_byte_offset` (ASCII and Unicode/emoji documents)
-- `DocumentState::apply_changes` (incremental edits)
-
-### 2.4 Kani Formal Verification Harnesses
-
-Pure, panic-sensitive indexing, boundary, and state-machine logic is verified with [Kani](https://model-checking.github.io/kani/) (CBMC-based Rust model checker):
-
-- **Placement & Isolation**: Proof harnesses live in `#[cfg(kani)] mod kani_proofs` at the end of target modules (`src/analysis/parser.rs`, `src/analysis/scope.rs`, `src/analysis/syntax.rs`, `src/analysis/workspace.rs`, `src/document.rs`, `src/lsp/completion.rs`, `src/lsp/diagnostics.rs`, `src/lsp/symbols.rs`, `src/runtime/daemon.rs`, `src/runtime/man.rs`), and shared symbolic input helpers live in `src/kani_utils.rs` (`#[cfg(kani)]` only), including `with_any_utf8` (a concrete-index RFC 3629 UTF-8 DFA that avoids `core::str::validations` CBMC symbolic-execution blowup). Keeping all proof code behind `#[cfg(kani)]` prevents impacting `cargo-llvm-cov` / `octocov` (`diff: 0%`), `cargo test`, or `nix build`.
-- **Naming Convention**: Tier 1 fast PR harnesses use the `kani_fast_` prefix so CI can select them with `--harness kani_fast_`. Tier 2 deeper harnesses (multi-line, wider-bound, or heavier state-space checks) use the `kani_deep_` prefix so scheduled/manual runs can select them with `--harness kani_deep_`.
-- **Local Execution**:
-  ```bash
-  # Run Tier 1 fast harnesses or Tier 2 deep harnesses
-  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --output-format=terse --harness kani_fast_
-  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --output-format=terse -Z unstable-options --harness-timeout 300s --harness kani_deep_
-  # Print a concrete counterexample as a unit test on failure
-  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness <name> \
-    -Z concrete-playback --concrete-playback=print
-  ```
-- **Why Excluded from Pre-commit & Nix**: Kani is intentionally excluded from `.githooks/pre-commit` (to keep commit latency low) and `flake.nix` (`nativeBuildInputs` / `devShells`), because `cargo-kani setup` downloads prebuilt CBMC/toolchain bundles over the network and does not fit Nix's offline build sandbox.
+When `nix` is installed and not already inside `nix develop`, the hook re-executes itself inside `nix develop` and runs four stages in order: formatting, Clippy, build, and tests (`cargo test --all-targets`). Each step buffers its output and prints only a one-line status on success (full output on failure); set `ZSHCS_HOOK_VERBOSE=1` to stream output live.
 
 ---
 
-## 3. Local Pre-Commit Hook (`.githooks/pre-commit`)
+## 3. GitHub Actions Workflows (`.github/workflows/`)
 
-Configure the repository's native pre-commit hook once per clone:
+Out-of-repo branch protection (`default branches` ruleset) marks the required checks listed below:
 
-```bash
-git config core.hooksPath .githooks
-```
-
-When `nix` is installed and the hook is not already running inside `nix develop`, it automatically re-executes itself inside `nix develop` and runs four steps:
-
-1. **Formatting**: `nix fmt -- --fail-on-change` (or `cargo fmt --check` without Nix)
-2. **Linting**: `cargo clippy -q --no-deps --all-targets -- -D warnings`
-3. **Build**: `cargo build -q`
-4. **Tests**: `cargo test -q --all-targets`
-
-By default, each step buffers its output and prints it only on failure. Set `ZSHCS_HOOK_VERBOSE=1` to stream step output live.
-
----
-
-## 4. GitHub Actions Workflows (`.github/workflows/`)
-
-- **`ci.yml` (Rust CI)**:
-  - `build`: Matrix (`fail-fast: false`) across `ubuntu-latest` and `macos-latest` running `cargo fmt --check`, `cargo clippy --no-deps --all-targets -- -D warnings`, `cargo build --release`, and `cargo test --all-targets` (with `zsh` installed). `build (ubuntu-latest)` is required in the `default branches` ruleset; `build (macos-latest)` is optional.
-  - `coverage`: Runs `cargo-llvm-cov` on `ubuntu-latest` and enforces coverage thresholds via `octocov` (`>= 85%`) (required).
-- **`kani-deep.yml` (Kani Deep)**:
-  - `kani-deep`: Runs Tier 2 deeper Kani proofs (`--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 300s --harness kani_deep_`) on `ubuntu-latest` (`timeout-minutes: 60`) with `RUSTUP_HOME="$HOME/.kani/rustup"`, pinned `KANI_VERSION` (`0.69.0`), and caches shared with `kani-fast.yml`. Triggered weekly (`0 3 * * 0` UTC) and via `workflow_dispatch` (with optional `harness` and `kani_version` inputs; empty `harness` runs all harnesses).
-- **`kani-fast.yml` (Kani Fast)**:
-  - `kani-fast`: Runs Tier 1 Kani proofs (`--lib -j 2 --output-format=terse -Z unstable-options --harness-timeout 60s --harness kani_fast_`) on `ubuntu-latest` with `RUSTUP_HOME="$HOME/.kani/rustup"` and pinned `KANI_VERSION` (`0.69.0`). Triggered on `pull_request`, `push` to `main` (to seed shared caches), and `workflow_dispatch` (with optional `harness` and `kani_version` inputs). Uses an in-job `git diff` filter over `src/`, `Cargo.{toml,lock}`, `rust-toolchain.toml`, and `.github/workflows/kani-fast.yml` so docs-only PRs exit cleanly instead of hanging. Required in the `default branches` ruleset.
-- **`nix.yml` (Nix CI)**:
-  - `flake-check`: Runs `nix fmt -- --ci` and `nix flake check --no-build --all-systems --keep-going` (required).
-  - `dev-shell`: Matrix (`fail-fast: false`) running `cargo clippy`, `cargo build --release`, and `cargo test` inside `nix develop` across `ubuntu-latest`, `macos-latest`, and `ubuntu-24.04-arm`. Only `dev-shell (ubuntu-latest)` is required in the `default branches` ruleset (`macos-latest` and `ubuntu-24.04-arm` are optional).
-  - `nix-build`: Matrix (`fail-fast: false`) running `nix build` across the same three platforms (named `nix-build` to avoid colliding with `ci.yml`'s `build` status check name). Only `nix-build (ubuntu-latest)` is required (`macos-latest` and `ubuntu-24.04-arm` are optional).
-- **`nix-diff.yml` (Nix Diff)**: Computes derivation diffs for `devShells` (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`) and `packages` (`x86_64-linux`) on `ubuntu-latest` for pull requests and posts/updates a summary comment.
-- **`verify-lockfile.yml` (Action Lockfile Verification)**: Runs the `github/gh-actions-lock` verify action on `ubuntu-slim` to ensure `.github/workflows/actions.lock` matches workflow action pins.
+| Workflow | Role | Triggers | Required Check(s) | Design Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `ci.yml` | Rust fmt/clippy/release build/test matrix and `octocov` coverage gate (`.octocov.yml`) | PR / push to `main` | `build (ubuntu-latest)`, `coverage` | `macos-latest` is optional. |
+| `kani-deep.yml` | Tier 2 deeper Kani proofs (`kani_deep_`) | Weekly schedule / manual | None | Shares toolchain/artifact caches with `kani-fast.yml`; empty `harness` input on manual dispatch runs all harnesses. |
+| `kani-fast.yml` | Tier 1 Kani proofs (`kani_fast_`) and shared cache seeding | PR / push to `main` / manual | `kani-fast` | Uses an in-job `git diff` filter instead of workflow `paths:` so docs-only PRs report a passing required check instead of hanging. |
+| `nix-diff.yml` | PR Nix derivation diff summary comment | PR | None | Informational only. |
+| `nix.yml` | `nix fmt`, flake check, `devShell`, and `nix build` matrix | PR / push to `main` | `flake-check`, `dev-shell (ubuntu-latest)`, `nix-build (ubuntu-latest)` | Build job is named `nix-build` to avoid colliding with `ci.yml`'s `build` check; non-`ubuntu-latest` platforms are optional. |
+| `verify-lockfile.yml` | Verifies `.github/workflows/actions.lock` against workflows and upstream pins | PR / push to `main` | None (check name: `verify`) | Runs via `github/gh-actions-lock`. |

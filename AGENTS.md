@@ -17,7 +17,7 @@ Refer to and maintain the following documentation files under `docs/`:
 | [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md) | Understanding overall 3-layer design, dependency rules, `DocumentManager`, config, errors, logging, or `doctor`. | Adding/moving layers, changing dependency boundaries, or modifying cross-cutting subsystems (`cli`, `config`, `doctor`, `document`, `error`, `logging`). |
 | [**docs/COMPLETION_ENGINE.md**](docs/COMPLETION_ENGINE.md) | Working on `bin/capture.zsh`, `bin/zptyrc.zsh`, `src/runtime/daemon.rs`, or the PTY completion pipeline. | Changing the daemon RPC protocol, `compadd` hook, supervisor timeout/cancellation logic, or completion resolution flow. |
 | [**docs/LSP_FEATURES.md**](docs/LSP_FEATURES.md) | Working on `src/lsp/` adapters, `src/analysis/` (`DocumentIndex`, scope, workspace), or experimental config options. | Adding/modifying LSP capabilities, experimental settings, `DocumentIndex` IR, scoping rules, or feature request lifecycles. |
-| [**docs/TESTING_AND_CI.md**](docs/TESTING_AND_CI.md) | Checking test organization, Criterion benchmarks, `.githooks/pre-commit`, or `.github/workflows/`. | Adding new test suites/benchmarks or changing pre-commit hooks or GitHub Actions CI workflows. |
+| [**docs/TESTING_AND_CI.md**](docs/TESTING_AND_CI.md) | Checking test organization, Criterion benchmarks, `.githooks/pre-commit`, or `.github/workflows/`. | Changing verification layout, test/proof placement conventions, pre-commit design, or CI workflow roles / required-check policy. |
 
 ## Development Methodology
 
