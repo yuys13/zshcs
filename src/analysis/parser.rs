@@ -130,41 +130,40 @@ pub fn parse_document(text: &str) -> DocumentIndex {
 
         let num_stmts = stmts.len();
         for (stmt_idx, stmt) in stmts.into_iter().enumerate() {
-            let is_first_stmt = stmt_idx == 0;
+            let continues_prev_line = stmt_idx == 0 && line[..stmt.start_byte].trim().is_empty();
             let is_last_stmt = stmt_idx + 1 == num_stmts;
 
-            let pending_decl_for_this_stmt = if is_first_stmt {
+            let pending_decl_for_this_stmt = if continues_prev_line {
                 current_pending_decl_kw.take()
             } else {
                 None
             };
-            let pending_decl_global_for_this_stmt = if is_first_stmt {
+            let pending_decl_global_for_this_stmt = if continues_prev_line {
                 std::mem::take(&mut current_pending_decl_global)
             } else {
                 false
             };
-            let pending_function_for_this_stmt = if is_first_stmt {
+            let pending_function_for_this_stmt = if continues_prev_line {
                 std::mem::take(&mut current_pending_function_kw)
             } else {
                 false
             };
-            let pending_for_or_select_for_this_stmt =
-                if is_first_stmt && line[..stmt.start_byte].trim().is_empty() {
-                    current_pending_for_or_select_kw.take()
-                } else {
-                    None
-                };
-            let pending_read_for_this_stmt = if is_first_stmt {
+            let pending_for_or_select_for_this_stmt = if continues_prev_line {
+                current_pending_for_or_select_kw.take()
+            } else {
+                None
+            };
+            let pending_read_for_this_stmt = if continues_prev_line {
                 std::mem::take(&mut current_pending_read_kw)
             } else {
                 false
             };
-            let pending_alias_for_this_stmt = if is_first_stmt {
+            let pending_alias_for_this_stmt = if continues_prev_line {
                 std::mem::take(&mut current_pending_alias_kw)
             } else {
                 false
             };
-            let pending_source_for_this_stmt = if is_first_stmt {
+            let pending_source_for_this_stmt = if continues_prev_line {
                 std::mem::take(&mut current_pending_source_kw)
             } else {
                 false
@@ -698,7 +697,8 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                 let doc_comment = extract_preceding_comment_block(&lines, line_idx);
                 let mut reached_header_end = false;
                 for (word_offset, word) in split_words_with_offsets(after_kw) {
-                    let clean_word = word.trim_end_matches(';').trim_end_matches('\\');
+                    let word_no_bs = word.trim_end_matches('\\');
+                    let clean_word = word_no_bs.trim_end_matches(';');
                     if clean_word == "in"
                         || clean_word == "do"
                         || word.starts_with(';')
@@ -735,8 +735,12 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                             },
                             false,
                         ));
+                        if loop_kind == VariableDeclKind::SelectLoop {
+                            reached_header_end = true;
+                            break;
+                        }
                     }
-                    if word.ends_with(';') {
+                    if word_no_bs.ends_with(';') {
                         reached_header_end = true;
                         break;
                     }
@@ -1395,6 +1399,12 @@ fn_a() {
             ("for_paren_cont", "for \\\nitem (a \\\nb); do\ndone\n"),
             ("for_brace_cont", "for item {echo mid \\\nhi}\n"),
             ("for_semi_in_paren", "for \\\nitem a(b; \\\nc\n"),
+            ("for_semi_in_paren_glued_bs", "for \\\nitem a(b;\\\nc\n"),
+            ("for_in_semi_glued_bs", "for \\\nitem (in;\\\nc\n"),
+            (
+                "for_next_line_paren_list",
+                "for item \\\n(a \\\nb); do\ndone\n",
+            ),
         ] {
             let parsed = parse_document(input);
             let names: Vec<&str> = parsed.variables.iter().map(|v| v.name.as_str()).collect();
@@ -1500,6 +1510,77 @@ fn_a() {
             .collect();
         assert_eq!(ls_names, vec!["item"]);
         assert_eq!(leading_semi.variables[0].kind, VariableDeclKind::ForLoop);
+
+        let select_multi_cont = parse_document("select k \\\nv in 1 2; do break; done\n");
+        let smc_names: Vec<&str> = select_multi_cont
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(smc_names, vec!["k"]);
+        assert_eq!(
+            select_multi_cont.variables[0].kind,
+            VariableDeclKind::SelectLoop
+        );
+        assert_eq!(
+            select_multi_cont.variables[0].name_range,
+            Range::new(Position::new(0, 7), Position::new(0, 8))
+        );
+
+        let select_multi_single = parse_document("select a b in 1 2; do break; done\n");
+        let sms_names: Vec<&str> = select_multi_single
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(sms_names, vec!["a"]);
+        assert_eq!(
+            select_multi_single.variables[0].kind,
+            VariableDeclKind::SelectLoop
+        );
+        assert_eq!(
+            select_multi_single.variables[0].name_range,
+            Range::new(Position::new(0, 7), Position::new(0, 8))
+        );
+
+        for (case, input) in [
+            ("indented_brace", "for item \\\n  { a=1; echo hi; }\n"),
+            ("glued_brace", "for item \\\n{a=1; echo hi;}\n"),
+        ] {
+            let parsed = parse_document(input);
+            let names: Vec<&str> = parsed.variables.iter().map(|v| v.name.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["item", "a"],
+                "unexpected variables for case {case}"
+            );
+            assert_eq!(parsed.variables[0].kind, VariableDeclKind::ForLoop);
+            assert_eq!(parsed.variables[1].kind, VariableDeclKind::Direct);
+        }
+
+        let local_leading_semi = parse_document("local \\\n; x=1\n");
+        let lls_names: Vec<&str> = local_leading_semi
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(lls_names, vec!["x"]);
+        assert_eq!(
+            local_leading_semi.variables[0].kind,
+            VariableDeclKind::Direct
+        );
+
+        let read_leading_brace = parse_document("read \\\n{ x=1; }\n");
+        let rlb_names: Vec<&str> = read_leading_brace
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(rlb_names, vec!["x"]);
+        assert_eq!(
+            read_leading_brace.variables[0].kind,
+            VariableDeclKind::Direct
+        );
     }
 
     #[test]
