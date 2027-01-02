@@ -1,6 +1,6 @@
 # Testing, Benchmarks & CI Pipelines
 
-This document describes the verification layout, placement conventions, design rationale, and CI required-check policy for `zshcs`. For exact commands, flags, version pins, timeouts, schedules, and runner matrices, refer to `.githooks/pre-commit`, `.github/workflows/`, and `AGENTS.md`.
+This document describes the verification layout, placement conventions, design rationale, and CI required-check policy for `zshcs`. For exact commands, flags, coverage thresholds, version pins, timeouts, schedules, and runner matrices, refer to `.githooks/pre-commit`, `.github/workflows/`, `.octocov.yml`, and `AGENTS.md`.
 
 ---
 
@@ -34,9 +34,9 @@ Out-of-repo branch protection (`default branches` ruleset) marks the required ch
 
 | Workflow | Role | Triggers | Required Check(s) | Design Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `ci.yml` | Rust fmt/clippy/release build/test matrix and `octocov` coverage gate | PR / push to `main` | `build (ubuntu-latest)`, `coverage` | `macos-latest` is optional. |
+| `ci.yml` | Rust fmt/clippy/release build/test matrix and `octocov` coverage gate (`.octocov.yml`) | PR / push to `main` | `build (ubuntu-latest)`, `coverage` | `macos-latest` is optional. |
 | `kani-deep.yml` | Tier 2 deeper Kani proofs (`kani_deep_`) | Weekly schedule / manual | None | Shares toolchain/artifact caches with `kani-fast.yml`; empty `harness` input on manual dispatch runs all harnesses. |
 | `kani-fast.yml` | Tier 1 Kani proofs (`kani_fast_`) and shared cache seeding | PR / push to `main` / manual | `kani-fast` | Uses an in-job `git diff` filter instead of workflow `paths:` so docs-only PRs report a passing required check instead of hanging. |
 | `nix-diff.yml` | PR Nix derivation diff summary comment | PR | None | Informational only. |
 | `nix.yml` | `nix fmt`, flake check, `devShell`, and `nix build` matrix | PR / push to `main` | `flake-check`, `dev-shell (ubuntu-latest)`, `nix-build (ubuntu-latest)` | Build job is named `nix-build` to avoid colliding with `ci.yml`'s `build` check; non-`ubuntu-latest` platforms are optional. |
-| `verify-lockfile.yml` | Verifies `.github/workflows/actions.lock` matches pinned actions | PR / push to `main` | None (check name: `verify`) | Runs via `github/gh-actions-lock`. |
+| `verify-lockfile.yml` | Verifies `.github/workflows/actions.lock` against workflows and upstream pins | PR / push to `main` | None (check name: `verify`) | Runs via `github/gh-actions-lock`. |
