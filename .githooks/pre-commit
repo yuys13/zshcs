@@ -22,7 +22,6 @@ fi
 
 CURRENT_LOG_FILE=""
 CURRENT_STEP_LABEL=""
-CURRENT_CHILD_PID=""
 cleanup_log() {
     if [[ -n "${CURRENT_LOG_FILE:-}" ]]; then
         rm -f "$CURRENT_LOG_FILE"
@@ -31,18 +30,11 @@ cleanup_log() {
 }
 handle_interrupt() {
     local rc="$1"
-    trap - HUP INT TERM
-    if [[ -n "${CURRENT_CHILD_PID:-}" ]]; then
-        kill "$CURRENT_CHILD_PID" 2>/dev/null || true
-        wait "$CURRENT_CHILD_PID" 2>/dev/null || true
-        CURRENT_CHILD_PID=""
-    fi
+    cleanup_log
     if [[ -n "${CURRENT_STEP_LABEL:-}" ]]; then
         echo "INTERRUPTED"
-        echo "Interrupted during: $CURRENT_STEP_LABEL" >&2
         CURRENT_STEP_LABEL=""
     fi
-    cleanup_log
     exit "$rc"
 }
 trap cleanup_log EXIT
@@ -64,16 +56,13 @@ run_step() {
     CURRENT_LOG_FILE="$log_file"
     CURRENT_STEP_LABEL="$label"
     printf "%s... " "$label"
-    "$@" >"$log_file" 2>&1 &
-    CURRENT_CHILD_PID=$!
-    local rc=0
-    wait "$CURRENT_CHILD_PID" || rc=$?
-    CURRENT_CHILD_PID=""
-    CURRENT_STEP_LABEL=""
-    if [[ "$rc" -eq 0 ]]; then
+    if "$@" >"$log_file" 2>&1; then
+        CURRENT_STEP_LABEL=""
         cleanup_log
         echo "ok"
     else
+        local rc=$?
+        CURRENT_STEP_LABEL=""
         echo "FAILED"
         cat "$log_file" >&2
         cleanup_log
