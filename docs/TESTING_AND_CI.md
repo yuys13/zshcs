@@ -72,8 +72,8 @@ Pure, panic-sensitive indexing, boundary, and state-machine logic is verified wi
 - **Local Execution**:
   ```bash
   # Run Tier 1 fast harnesses or Tier 2 deep harnesses
-  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness kani_fast_
-  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib -Z unstable-options --harness-timeout 300s --harness kani_deep_
+  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --output-format=terse --harness kani_fast_
+  RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --output-format=terse -Z unstable-options --harness-timeout 300s --harness kani_deep_
   # Print a concrete counterexample as a unit test on failure
   RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness <name> \
     -Z concrete-playback --concrete-playback=print

@@ -42,12 +42,18 @@ To conserve LLM context window and prevent redundant execution:
   Avoid running `cargo test --all-targets` for iterative development.
 - **Quiet Mode**: Use quiet flags (e.g., `cargo test -q <test_name>`) to suppress
   lengthy output lists that consume context.
+- **Quiet Non-TTY CLI Polling**: Avoid raw `gh pr checks --watch` / `gh run watch`
+  stdout dumps in non-TTY shells; silence the watch loop and emit a single compact
+  JSON summary (e.g., `gh pr checks <PR> --watch -i 30 >/dev/null 2>&1; rc=$?; gh pr checks <PR> --json name,bucket,state,link --jq '.[] | if .bucket == "fail" then "\(.bucket)\t\(.name)\t\(.state)\t\(.link)" else "\(.bucket)\t\(.name)\t\(.state)" end'; exit $rc`).
+  Filter `gh pr view --comments` (`--json comments --jq '.comments[-2:][]'`) and
+  `gh run view --log` (`--log-failed | tail -n 80`).
 
 ### Kani Formal Verification Guidelines
 
 - Place proof harnesses in `#[cfg(kani)] mod kani_proofs` at the bottom of target modules, and shared symbolic input helpers in `src/kani_utils.rs`.
 - Gate all Kani-only code and helpers with `#[cfg(kani)]` so `cargo-llvm-cov` / `octocov` (`diff: 0%`) and `nix build` stay unaffected.
-- Use the `kani_fast_` prefix for Tier 1 PR harnesses (`RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --harness kani_fast_`) and the `kani_deep_` prefix for Tier 2 scheduled/manual deep harnesses (`RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib -Z unstable-options --harness-timeout 300s --harness kani_deep_`).
+- Use the `kani_fast_` prefix for Tier 1 PR harnesses (`RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --output-format=terse --harness kani_fast_`) and the `kani_deep_` prefix for Tier 2 scheduled/manual deep harnesses (`RUSTUP_HOME="$HOME/.kani/rustup" cargo-kani --lib --output-format=terse -Z unstable-options --harness-timeout 300s --harness kani_deep_`).
+- Do not pass `-q` to `cargo-kani` (it suppresses the verification summary); use `--output-format=terse`, and redirect noisy CBMC debugging runs with `--log-file <path>`. During iteration, run a single `--harness <exact_name>` and run the full `kani_fast_` batch only before opening/updating a PR.
 - Keep Kani excluded from `.githooks/pre-commit` and `flake.nix` (`nativeBuildInputs` / `devShells`); verify proofs locally with `cargo-kani` and in `.github/workflows/kani-fast.yml` (Tier 1) and `.github/workflows/kani-deep.yml` (Tier 2).
 
 ## Project Structure
