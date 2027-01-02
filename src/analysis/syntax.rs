@@ -199,11 +199,67 @@ pub fn skip_flags(input: &str) -> &str {
     rest
 }
 
-/// Checks whether a line ends with an unescaped line continuation backslash.
+/// Checks whether a single line (with optional trailing `\r`) ends with an unescaped
+/// line continuation backslash outside `#` comments and single-quoted strings.
 pub fn ends_with_line_continuation(line: &str) -> bool {
-    let trimmed = line.trim_end();
-    let backslash_count = trimmed.chars().rev().take_while(|c| *c == '\\').count();
-    backslash_count % 2 == 1
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if !line.ends_with('\\') {
+        return false;
+    }
+
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut param_brace_depth: usize = 0;
+
+    while i < len {
+        let b = bytes[i];
+
+        if in_quote == Some(b'\'') {
+            if b == b'\'' {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'\\' {
+            if i + 1 < len {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+        } else if b == b'\'' || b == b'"' || b == b'`' {
+            in_quote = Some(b);
+        } else if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+            param_brace_depth += 1;
+            i += 2;
+            continue;
+        } else if b == b'}' && param_brace_depth > 0 {
+            param_brace_depth -= 1;
+        } else if param_brace_depth == 0 && b == b'#' {
+            let is_comment_start = i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || matches!(
+                    bytes[i - 1],
+                    b';' | b'&' | b'|' | b'(' | b')' | b'`' | b'{' | b'}'
+                );
+            if is_comment_start {
+                return false;
+            }
+        }
+
+        i += 1;
+    }
+
+    false
 }
 
 /// Splits words with their start byte offsets in a string.
@@ -1710,6 +1766,44 @@ mod tests {
                 !is_var_ident_char(ch),
                 "expected {ch:?} (U+{:04X}) to be rejected as a variable identifier char",
                 ch as u32
+            );
+        }
+    }
+
+    #[test]
+    fn test_ends_with_line_continuation_quotes_escapes_and_comments() {
+        for (input, expected) in [
+            ("", false),
+            ("echo hi", false),
+            ("for item \\ ", false),
+            ("\\", true),
+            ("for item \\", true),
+            ("for item \\\r", true),
+            ("for item \\\\", false),
+            ("for item \\\\\\", true),
+            ("echo 'unclosed \\", false),
+            ("echo 'closed' \\", true),
+            ("echo 'literal\\' \\", true),
+            ("echo \"# not comment\" \\", true),
+            ("echo \"unclosed \\", true),
+            ("echo \"unclosed \\\\", false),
+            ("echo `# not comment` \\", true),
+            ("echo `unclosed \\", true),
+            ("echo ${#arr} \\", true),
+            ("echo } \\", true),
+            (r"echo \${ # comment \", false),
+            (r"echo \\${ # not comment } \", true),
+            ("# comment \\", false),
+            ("for item # comment \\", false),
+            ("{ # comment \\", false),
+            ("{# comment \\", false),
+            (";# comment \\", false),
+            ("echo foo#bar \\", true),
+        ] {
+            assert_eq!(
+                ends_with_line_continuation(input),
+                expected,
+                "unexpected continuation result for {input:?}"
             );
         }
     }

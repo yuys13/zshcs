@@ -125,15 +125,6 @@ pub fn parse_document(text: &str) -> DocumentIndex {
 
         let stmts = split_line_statements(line);
         if stmts.is_empty() {
-            if has_line_continuation {
-                pending_decl_kw = current_pending_decl_kw;
-                pending_decl_has_global_flag = current_pending_decl_global;
-                pending_function_kw = current_pending_function_kw;
-                pending_for_or_select_kw = current_pending_for_or_select_kw;
-                pending_read_kw = current_pending_read_kw;
-                pending_alias_kw = current_pending_alias_kw;
-                pending_source_kw = current_pending_source_kw;
-            }
             continue;
         }
 
@@ -1509,6 +1500,72 @@ fn_a() {
             .collect();
         assert_eq!(ls_names, vec!["item"]);
         assert_eq!(leading_semi.variables[0].kind, VariableDeclKind::ForLoop);
+    }
+
+    #[test]
+    fn test_parse_for_select_comment_backslash_does_not_continue() {
+        let for_comment_cmd = parse_document("for item # comment \\\necho hi\n");
+        let fc_names: Vec<&str> = for_comment_cmd
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(fc_names, vec!["item"]);
+        assert_eq!(for_comment_cmd.variables[0].kind, VariableDeclKind::ForLoop);
+
+        let for_comment_assign = parse_document("for item # comment \\\nx=1\n");
+        let fa_names: Vec<&str> = for_comment_assign
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(fa_names, vec!["item", "x"]);
+        assert_eq!(
+            for_comment_assign.variables[0].kind,
+            VariableDeclKind::ForLoop
+        );
+        assert_eq!(
+            for_comment_assign.variables[1].kind,
+            VariableDeclKind::Direct
+        );
+
+        let for_brace_comment = parse_document("for \\\nitem \\\n{ # comment \\\na=1\n");
+        let fb_names: Vec<&str> = for_brace_comment
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(fb_names, vec!["item", "a"]);
+        assert_eq!(
+            for_brace_comment.variables[0].kind,
+            VariableDeclKind::ForLoop
+        );
+        assert_eq!(
+            for_brace_comment.variables[1].kind,
+            VariableDeclKind::Direct
+        );
+
+        let for_semi_comment = parse_document("for \\\nitem \\\n; # comment \\\na=1\n");
+        let fs_names: Vec<&str> = for_semi_comment
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(fs_names, vec!["item", "a"]);
+        assert_eq!(
+            for_semi_comment.variables[0].kind,
+            VariableDeclKind::ForLoop
+        );
+        assert_eq!(for_semi_comment.variables[1].kind, VariableDeclKind::Direct);
+
+        let local_comment = parse_document("local \\\n# comment \\\na=1\n");
+        let lc_names: Vec<&str> = local_comment
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(lc_names, vec!["a"]);
+        assert_eq!(local_comment.variables[0].kind, VariableDeclKind::Direct);
     }
 }
 
