@@ -63,6 +63,18 @@ fn find_enclosing_fn_index(
         .map(|(idx, _)| idx)
 }
 
+enum PendingContinuation {
+    Source,
+    Function,
+    Alias,
+    Decl {
+        kw: &'static str,
+        has_global_flag: bool,
+    },
+    ForOrSelect(VariableDeclKind),
+    Read,
+}
+
 /// Parses a Zsh document in a single pass into a unified `DocumentIndex`.
 pub fn parse_document(text: &str) -> DocumentIndex {
     let lines: Vec<&str> = text.lines().collect();
@@ -72,56 +84,25 @@ pub fn parse_document(text: &str) -> DocumentIndex {
     let mut sources = Vec::new();
 
     let mut heredoc_delimiter: Option<String> = None;
-    let mut pending_decl_kw: Option<&'static str> = None;
-    let mut pending_decl_has_global_flag = false;
-    let mut pending_function_kw = false;
-    let mut pending_for_or_select_kw: Option<VariableDeclKind> = None;
-    let mut pending_read_kw = false;
-    let mut pending_alias_kw = false;
-    let mut pending_source_kw = false;
+    let mut pending: Option<PendingContinuation> = None;
 
     for (line_idx, &line) in lines.iter().enumerate() {
         if let Some(ref delim) = heredoc_delimiter {
             if line.trim_start_matches('\t').trim_end() == delim {
                 heredoc_delimiter = None;
             }
-            pending_decl_kw = None;
-            pending_decl_has_global_flag = false;
-            pending_function_kw = false;
-            pending_for_or_select_kw = None;
-            pending_read_kw = false;
-            pending_alias_kw = false;
-            pending_source_kw = false;
+            pending = None;
             continue;
         }
 
         if let Some(delim) = detect_heredoc_delimiter(line) {
             heredoc_delimiter = Some(delim);
-            pending_decl_kw = None;
-            pending_decl_has_global_flag = false;
-            pending_function_kw = false;
-            pending_for_or_select_kw = None;
-            pending_read_kw = false;
-            pending_alias_kw = false;
-            pending_source_kw = false;
+            pending = None;
         }
 
         let has_line_continuation = ends_with_line_continuation(line);
-        let mut current_pending_decl_kw = pending_decl_kw.take();
-        let mut current_pending_decl_global = std::mem::take(&mut pending_decl_has_global_flag);
-        let mut current_pending_function_kw = std::mem::take(&mut pending_function_kw);
-        let mut current_pending_for_or_select_kw = pending_for_or_select_kw.take();
-        let mut current_pending_read_kw = std::mem::take(&mut pending_read_kw);
-        let mut current_pending_alias_kw = std::mem::take(&mut pending_alias_kw);
-        let mut current_pending_source_kw = std::mem::take(&mut pending_source_kw);
-
-        let mut next_pending_decl_kw: Option<&'static str> = None;
-        let mut next_pending_decl_global = false;
-        let mut next_pending_function_kw = false;
-        let mut next_pending_for_or_select_kw: Option<VariableDeclKind> = None;
-        let mut next_pending_read_kw = false;
-        let mut next_pending_alias_kw = false;
-        let mut next_pending_source_kw = false;
+        let mut current_pending = pending.take();
+        let mut next_pending: Option<PendingContinuation> = None;
 
         let stmts = split_line_statements(line);
         if stmts.is_empty() {
@@ -133,40 +114,10 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             let continues_prev_line = stmt_idx == 0 && line[..stmt.start_byte].trim().is_empty();
             let is_last_stmt = stmt_idx + 1 == num_stmts;
 
-            let pending_decl_for_this_stmt = if continues_prev_line {
-                current_pending_decl_kw.take()
+            let pending_for_this_stmt = if continues_prev_line {
+                current_pending.take()
             } else {
                 None
-            };
-            let pending_decl_global_for_this_stmt = if continues_prev_line {
-                std::mem::take(&mut current_pending_decl_global)
-            } else {
-                false
-            };
-            let pending_function_for_this_stmt = if continues_prev_line {
-                std::mem::take(&mut current_pending_function_kw)
-            } else {
-                false
-            };
-            let pending_for_or_select_for_this_stmt = if continues_prev_line {
-                current_pending_for_or_select_kw.take()
-            } else {
-                None
-            };
-            let pending_read_for_this_stmt = if continues_prev_line {
-                std::mem::take(&mut current_pending_read_kw)
-            } else {
-                false
-            };
-            let pending_alias_for_this_stmt = if continues_prev_line {
-                std::mem::take(&mut current_pending_alias_kw)
-            } else {
-                false
-            };
-            let pending_source_for_this_stmt = if continues_prev_line {
-                std::mem::take(&mut current_pending_source_kw)
-            } else {
-                false
             };
 
             let trimmed = stmt.text.trim_start();
@@ -179,17 +130,20 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             let stmt_offset = stmt.start_byte + stmt_indent;
 
             // 1. Source / `.` directives
-            if pending_source_for_this_stmt
-                || trimmed == "source"
-                || trimmed == "source\\"
-                || trimmed.starts_with("source ")
-                || trimmed.starts_with("source\t")
-                || trimmed == "."
-                || trimmed == ".\\"
-                || trimmed.starts_with(". ")
-                || trimmed.starts_with(".\t")
+            let is_pending_source =
+                matches!(pending_for_this_stmt, Some(PendingContinuation::Source));
+            if is_pending_source
+                || (pending_for_this_stmt.is_none()
+                    && (trimmed == "source"
+                        || trimmed == "source\\"
+                        || trimmed.starts_with("source ")
+                        || trimmed.starts_with("source\t")
+                        || trimmed == "."
+                        || trimmed == ".\\"
+                        || trimmed.starts_with(". ")
+                        || trimmed.starts_with(".\t")))
             {
-                let parsed_source = if pending_source_for_this_stmt {
+                let parsed_source = if is_pending_source {
                     Some((trimmed, stmt_offset, stmt_offset))
                 } else if trimmed == "source"
                     || trimmed == "source\\"
@@ -197,7 +151,7 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                     || trimmed == ".\\"
                 {
                     if is_last_stmt && has_line_continuation {
-                        next_pending_source_kw = true;
+                        next_pending = Some(PendingContinuation::Source);
                     }
                     None
                 } else if trimmed.starts_with("source ") || trimmed.starts_with("source\t") {
@@ -210,7 +164,7 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                     let after_trimmed = after_cmd.trim_start();
                     if after_trimmed.is_empty() || after_trimmed == "\\" {
                         if is_last_stmt && has_line_continuation {
-                            next_pending_source_kw = true;
+                            next_pending = Some(PendingContinuation::Source);
                         }
                     } else {
                         let arg_trim_len = after_cmd.len() - after_trimmed.len();
@@ -258,13 +212,16 @@ pub fn parse_document(text: &str) -> DocumentIndex {
 
             // 2. Shell Functions
             // 2.1 Keyword style: `function [flags] func [()] ...`
-            if trimmed.starts_with("function ")
-                || trimmed.starts_with("function\t")
-                || trimmed == "function"
-                || trimmed == "function\\"
-                || pending_function_for_this_stmt
+            let is_pending_function =
+                matches!(pending_for_this_stmt, Some(PendingContinuation::Function));
+            if is_pending_function
+                || (pending_for_this_stmt.is_none()
+                    && (trimmed.starts_with("function ")
+                        || trimmed.starts_with("function\t")
+                        || trimmed == "function"
+                        || trimmed == "function\\"))
             {
-                let (after_kw, kw_prefix_len) = if pending_function_for_this_stmt {
+                let (after_kw, kw_prefix_len) = if is_pending_function {
                     (trimmed, 0)
                 } else if trimmed.len() > 8 {
                     (&trimmed[8..], 8)
@@ -281,12 +238,9 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                     .take_while(|c| is_func_ident_char(*c) && *c != '(' && *c != '{')
                     .collect();
 
-                if name.is_empty()
-                    && is_last_stmt
-                    && has_line_continuation
-                    && !pending_function_for_this_stmt
+                if name.is_empty() && is_last_stmt && has_line_continuation && !is_pending_function
                 {
-                    next_pending_function_kw = true;
+                    next_pending = Some(PendingContinuation::Function);
                     continue;
                 }
 
@@ -344,10 +298,15 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                         continue;
                     }
                 }
+                if is_pending_function {
+                    continue;
+                }
             }
 
             // 2.2 POSIX style: `func() { ... }` or `func () { ... }`
-            if let Some(open_paren_idx) = trimmed.find('(') {
+            if pending_for_this_stmt.is_none()
+                && let Some(open_paren_idx) = trimmed.find('(')
+            {
                 let name_part = trimmed[..open_paren_idx].trim_end();
                 if !name_part.is_empty()
                     && !name_part.starts_with('#')
@@ -405,23 +364,25 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             }
 
             // 3. Alias Declarations: `alias ll='ls -la'`, `alias -g G='| grep'`
-            if trimmed.starts_with("alias ")
-                || trimmed.starts_with("alias\t")
-                || trimmed == "alias"
-                || trimmed == "alias\\"
-                || pending_alias_for_this_stmt
+            let is_pending_alias =
+                matches!(pending_for_this_stmt, Some(PendingContinuation::Alias));
+            if is_pending_alias
+                || (pending_for_this_stmt.is_none()
+                    && (trimmed.starts_with("alias ")
+                        || trimmed.starts_with("alias\t")
+                        || trimmed == "alias"
+                        || trimmed == "alias\\"))
             {
                 if is_last_stmt && has_line_continuation {
-                    next_pending_alias_kw = true;
+                    next_pending = Some(PendingContinuation::Alias);
                 }
-                let (after_alias, alias_offset) =
-                    if trimmed.starts_with("alias ") || trimmed.starts_with("alias\t") {
-                        (&trimmed[5..], stmt_offset + 5)
-                    } else if trimmed == "alias" || trimmed == "alias\\" {
-                        ("", stmt_offset + 5)
-                    } else {
-                        (trimmed, stmt_offset)
-                    };
+                let (after_alias, alias_offset) = if is_pending_alias {
+                    (trimmed, stmt_offset)
+                } else if trimmed.starts_with("alias ") || trimmed.starts_with("alias\t") {
+                    (&trimmed[5..], stmt_offset + 5)
+                } else {
+                    ("", stmt_offset + 5)
+                };
 
                 let doc_comment = extract_preceding_comment_block(&lines, line_idx);
                 for token in split_declaration_tokens(after_alias) {
@@ -482,34 +443,33 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             }
 
             // 4. Keyword Variable Declarations: `local`, `export`, `typeset`, etc.
-            let mut matched_decl_kw = false;
-            let mut active_kw: Option<&'static str> = None;
-            let mut after_kw_slice = "";
-            let mut kw_offset = stmt_offset;
+            let decl_match = match pending_for_this_stmt {
+                Some(PendingContinuation::Decl {
+                    kw,
+                    has_global_flag,
+                }) => Some((kw, has_global_flag, trimmed, stmt_offset)),
+                None => DECL_KEYWORDS.iter().copied().find_map(|kw| {
+                    if trimmed.starts_with(kw)
+                        && (trimmed[kw.len()..].starts_with(' ')
+                            || trimmed[kw.len()..].starts_with('\t')
+                            || trimmed.len() == kw.len()
+                            || trimmed[kw.len()..].starts_with('\\'))
+                    {
+                        Some((
+                            kw,
+                            kw == "export",
+                            &trimmed[kw.len()..],
+                            stmt_offset + kw.len(),
+                        ))
+                    } else {
+                        None
+                    }
+                }),
+                Some(_) => None,
+            };
 
-            for &kw in DECL_KEYWORDS {
-                if trimmed.starts_with(kw)
-                    && (trimmed[kw.len()..].starts_with(' ')
-                        || trimmed[kw.len()..].starts_with('\t')
-                        || trimmed.len() == kw.len()
-                        || trimmed[kw.len()..].starts_with('\\'))
-                {
-                    matched_decl_kw = true;
-                    active_kw = Some(kw);
-                    after_kw_slice = &trimmed[kw.len()..];
-                    kw_offset = stmt_offset + kw.len();
-                    break;
-                }
-            }
-
-            if !matched_decl_kw && let Some(kw) = pending_decl_for_this_stmt {
-                active_kw = Some(kw);
-                after_kw_slice = trimmed;
-                kw_offset = stmt_offset;
-            }
-
-            if let Some(kw) = active_kw {
-                let mut has_global_flag = kw == "export" || pending_decl_global_for_this_stmt;
+            if let Some((kw, initial_global_flag, after_kw_slice, kw_offset)) = decl_match {
+                let mut has_global_flag = initial_global_flag;
                 let doc_comment = extract_preceding_comment_block(&lines, line_idx);
                 let tokens = split_declaration_tokens(after_kw_slice);
                 for token in &tokens {
@@ -581,15 +541,19 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                     }
                 }
                 if is_last_stmt && has_line_continuation {
-                    next_pending_decl_kw = Some(kw);
-                    next_pending_decl_global = has_global_flag;
+                    next_pending = Some(PendingContinuation::Decl {
+                        kw,
+                        has_global_flag,
+                    });
                 }
                 continue;
             }
 
             // 5. Loop Variables
             // 5.1 C-style for loop: `for (( VAR = 0; ... ))`
-            if trimmed.starts_with("for ((") || trimmed.starts_with("for((") {
+            if pending_for_this_stmt.is_none()
+                && (trimmed.starts_with("for ((") || trimmed.starts_with("for(("))
+            {
                 let after_for = if let Some(stripped) = trimmed.strip_prefix("for ((") {
                     stripped
                 } else {
@@ -661,14 +625,15 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             }
 
             // 5.2 `for VAR in ...`, `for VAR (...)`, `for VAR ; do`, `select VAR in ...`
-            let for_or_select_kind = if let Some(loop_kind) = pending_for_or_select_for_this_stmt {
-                Some((0, loop_kind))
-            } else if trimmed.starts_with("for ") || trimmed.starts_with("for\t") {
-                Some((4, VariableDeclKind::ForLoop))
-            } else if trimmed.starts_with("select ") || trimmed.starts_with("select\t") {
-                Some((7, VariableDeclKind::SelectLoop))
-            } else {
-                None
+            let for_or_select_kind = match pending_for_this_stmt {
+                Some(PendingContinuation::ForOrSelect(loop_kind)) => Some((0, loop_kind)),
+                None if trimmed.starts_with("for ") || trimmed.starts_with("for\t") => {
+                    Some((4, VariableDeclKind::ForLoop))
+                }
+                None if trimmed.starts_with("select ") || trimmed.starts_with("select\t") => {
+                    Some((7, VariableDeclKind::SelectLoop))
+                }
+                _ => None,
             };
 
             if let Some((kw_len, loop_kind)) = for_or_select_kind {
@@ -725,22 +690,22 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                     }
                 }
                 if is_last_stmt && has_line_continuation && !reached_header_end {
-                    next_pending_for_or_select_kw = Some(loop_kind);
+                    next_pending = Some(PendingContinuation::ForOrSelect(loop_kind));
                 }
                 continue;
             }
 
             // 6. `read` statements: `read VAR`, `read -r line`, `while read ...`
-            let matched_read = find_read_command(trimmed);
-            if matched_read.is_some() || pending_read_for_this_stmt {
+            let read_match = if matches!(pending_for_this_stmt, Some(PendingContinuation::Read)) {
+                Some((stmt_offset, trimmed))
+            } else {
+                find_read_command(trimmed)
+                    .map(|(read_start, after)| (stmt_offset + read_start + 5, after))
+            };
+            if let Some((read_kw_offset, after_read)) = read_match {
                 if is_last_stmt && has_line_continuation {
-                    next_pending_read_kw = true;
+                    next_pending = Some(PendingContinuation::Read);
                 }
-                let (read_kw_offset, after_read) = if let Some((read_start, after)) = matched_read {
-                    (stmt_offset + read_start + 5, after)
-                } else {
-                    (stmt_offset, trimmed)
-                };
                 let doc_comment = extract_preceding_comment_block(&lines, line_idx);
 
                 for token in split_declaration_tokens(after_read) {
@@ -867,13 +832,7 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             }
         }
 
-        pending_decl_kw = next_pending_decl_kw;
-        pending_decl_has_global_flag = next_pending_decl_global;
-        pending_function_kw = next_pending_function_kw;
-        pending_for_or_select_kw = next_pending_for_or_select_kw;
-        pending_read_kw = next_pending_read_kw;
-        pending_alias_kw = next_pending_alias_kw;
-        pending_source_kw = next_pending_source_kw;
+        pending = next_pending;
     }
 
     // Post-pass: assign enclosing_fn / parent_fn and compute is_function_local
@@ -1594,6 +1553,267 @@ fn_a() {
             VariableDeclKind::Direct
         );
         assert!(!local_global_leading_semi.variables[0].is_function_local);
+    }
+
+    #[test]
+    fn test_parse_pending_decl_and_read_continuation_precedence() {
+        // DECL_KEYWORDS within-section precedence.
+        let local_then_export = parse_document("fn_a() {\n  local \\\n    export a=1\n}\n");
+        assert_eq!(local_then_export.variables.len(), 1);
+        let var = &local_then_export.variables[0];
+        assert_eq!(var.name, "a");
+        assert_eq!(var.kind, VariableDeclKind::Keyword("local"));
+        assert!(var.is_function_local);
+        assert_eq!(var.enclosing_fn, Some(0));
+        assert_eq!(
+            var.name_range,
+            Range::new(Position::new(2, 11), Position::new(2, 12))
+        );
+        assert_eq!(
+            var.full_range,
+            Range::new(Position::new(2, 11), Position::new(2, 14))
+        );
+
+        let export_then_local = parse_document("fn_b() {\n  export \\\n    local a=1\n}\n");
+        assert_eq!(export_then_local.variables.len(), 1);
+        let var = &export_then_local.variables[0];
+        assert_eq!(var.name, "a");
+        assert_eq!(var.kind, VariableDeclKind::Keyword("export"));
+        assert!(!var.is_function_local);
+        assert_eq!(
+            var.name_range,
+            Range::new(Position::new(2, 10), Position::new(2, 11))
+        );
+
+        let typeset_global_then_local =
+            parse_document("fn_c() {\n  typeset -g \\\n    local a=1\n}\n");
+        assert_eq!(typeset_global_then_local.variables.len(), 1);
+        let var = &typeset_global_then_local.variables[0];
+        assert_eq!(var.name, "a");
+        assert_eq!(var.kind, VariableDeclKind::Keyword("typeset"));
+        assert!(!var.is_function_local);
+
+        let typeset_multihop_global =
+            parse_document("fn_d() {\n  typeset \\\n    -g \\\n    local a=1\n}\n");
+        assert_eq!(typeset_multihop_global.variables.len(), 1);
+        let var = &typeset_multihop_global.variables[0];
+        assert_eq!(var.name, "a");
+        assert_eq!(var.kind, VariableDeclKind::Keyword("typeset"));
+        assert!(!var.is_function_local);
+
+        let local_then_readonly_and_export =
+            parse_document("local \\\n  readonly a=1; export b=2\n");
+        assert_eq!(local_then_readonly_and_export.variables.len(), 2);
+        assert_eq!(local_then_readonly_and_export.variables[0].name, "a");
+        assert_eq!(
+            local_then_readonly_and_export.variables[0].kind,
+            VariableDeclKind::Keyword("local")
+        );
+        assert_eq!(
+            local_then_readonly_and_export.variables[0].name_range,
+            Range::new(Position::new(1, 11), Position::new(1, 12))
+        );
+        assert_eq!(local_then_readonly_and_export.variables[1].name, "b");
+        assert_eq!(
+            local_then_readonly_and_export.variables[1].kind,
+            VariableDeclKind::Keyword("export")
+        );
+        assert_eq!(
+            local_then_readonly_and_export.variables[1].name_range,
+            Range::new(Position::new(1, 23), Position::new(1, 24))
+        );
+
+        let local_multihop_export = parse_document("local \\\n  export \\\n  a=1\n");
+        assert_eq!(local_multihop_export.variables.len(), 1);
+        assert_eq!(local_multihop_export.variables[0].name, "a");
+        assert_eq!(
+            local_multihop_export.variables[0].kind,
+            VariableDeclKind::Keyword("local")
+        );
+
+        // `read` within-section precedence.
+        let read_foo_read_bar = parse_document("read \\\n  foo read bar\n");
+        let names: Vec<&str> = read_foo_read_bar
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["foo", "bar"]);
+        assert_eq!(read_foo_read_bar.variables[0].kind, VariableDeclKind::Read);
+        assert_eq!(read_foo_read_bar.variables[1].kind, VariableDeclKind::Read);
+        assert_eq!(
+            read_foo_read_bar.variables[0].name_range,
+            Range::new(Position::new(1, 2), Position::new(1, 5))
+        );
+        assert_eq!(
+            read_foo_read_bar.variables[1].name_range,
+            Range::new(Position::new(1, 11), Position::new(1, 14))
+        );
+
+        let read_then_read_line = parse_document("read \\\n  read line\n");
+        let names: Vec<&str> = read_then_read_line
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["line"]);
+        assert_eq!(
+            read_then_read_line.variables[0].kind,
+            VariableDeclKind::Read
+        );
+        assert_eq!(
+            read_then_read_line.variables[0].name_range,
+            Range::new(Position::new(1, 7), Position::new(1, 11))
+        );
+
+        let read_multi_stmt = parse_document("read \\\n  foo read bar; read baz\n");
+        let names: Vec<&str> = read_multi_stmt
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["foo", "bar", "baz"]);
+        assert!(
+            read_multi_stmt
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Read)
+        );
+
+        let while_read_cont = parse_document("while read \\\n  foo read bar; do\n  :\ndone\n");
+        let names: Vec<&str> = while_read_cont
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["foo", "bar"]);
+        assert!(
+            while_read_cont
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Read)
+        );
+
+        let read_multihop = parse_document("read \\\n  read \\\n  foo bar\n");
+        let names: Vec<&str> = read_multihop
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["foo", "bar"]);
+        assert!(
+            read_multihop
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Read)
+        );
+    }
+
+    #[test]
+    fn test_parse_pending_continuation_cross_section_isolation() {
+        let local_source = parse_document("fn_s() {\n  local \\\n    source a=1\n}\n");
+        assert!(local_source.sources.is_empty());
+        assert_eq!(local_source.variables.len(), 1);
+        assert_eq!(local_source.variables[0].name, "a");
+        assert_eq!(
+            local_source.variables[0].kind,
+            VariableDeclKind::Keyword("local")
+        );
+        assert!(local_source.variables[0].is_function_local);
+
+        let local_alias = parse_document("fn_al() {\n  local \\\n    alias a=1\n}\n");
+        assert!(local_alias.aliases.is_empty());
+        assert_eq!(local_alias.variables.len(), 1);
+        assert_eq!(local_alias.variables[0].name, "a");
+        assert_eq!(
+            local_alias.variables[0].kind,
+            VariableDeclKind::Keyword("local")
+        );
+        assert!(local_alias.variables[0].is_function_local);
+
+        let local_function = parse_document("fn_fn() {\n  local \\\n    function foo\n}\n");
+        assert_eq!(local_function.functions.len(), 1);
+        assert_eq!(local_function.functions[0].name, "fn_fn");
+        assert_eq!(local_function.variables.len(), 1);
+        assert_eq!(local_function.variables[0].name, "foo");
+        assert_eq!(
+            local_function.variables[0].kind,
+            VariableDeclKind::Keyword("local")
+        );
+        assert!(local_function.variables[0].is_function_local);
+
+        let read_local = parse_document("fn_rl() {\n  read \\\n    local a b\n}\n");
+        let names: Vec<&str> = read_local
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a", "b"]);
+        assert!(
+            read_local
+                .variables
+                .iter()
+                .all(|v| v.kind == VariableDeclKind::Read && !v.is_function_local)
+        );
+
+        let read_source = parse_document("read \\\n  source a\n");
+        assert!(read_source.sources.is_empty());
+        assert_eq!(read_source.variables.len(), 1);
+        assert_eq!(read_source.variables[0].name, "a");
+        assert_eq!(read_source.variables[0].kind, VariableDeclKind::Read);
+
+        let read_for = parse_document("read \\\n  for x\n");
+        assert_eq!(read_for.variables.len(), 1);
+        assert_eq!(read_for.variables[0].name, "x");
+        assert_eq!(read_for.variables[0].kind, VariableDeclKind::Read);
+
+        let for_local = parse_document("for \\\n  local a in x y\n");
+        assert_eq!(for_local.variables.len(), 1);
+        assert_eq!(for_local.variables[0].name, "a");
+        assert_eq!(for_local.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            for_local.variables[0].name_range,
+            Range::new(Position::new(1, 8), Position::new(1, 9))
+        );
+
+        let for_source = parse_document("for \\\n  source a in x y\n");
+        assert!(for_source.sources.is_empty());
+        assert_eq!(for_source.variables.len(), 1);
+        assert_eq!(for_source.variables[0].name, "a");
+        assert_eq!(for_source.variables[0].kind, VariableDeclKind::ForLoop);
+
+        let alias_source = parse_document("alias \\\n  source foo='bar'\n");
+        assert!(alias_source.sources.is_empty());
+        assert_eq!(alias_source.aliases.len(), 1);
+        assert_eq!(alias_source.aliases[0].name, "foo");
+        assert_eq!(alias_source.aliases[0].expansion.as_deref(), Some("bar"));
+
+        let alias_alias = parse_document("alias \\\n  alias bar='baz'\n");
+        assert_eq!(alias_alias.aliases.len(), 1);
+        assert_eq!(alias_alias.aliases[0].name, "bar");
+        assert_eq!(alias_alias.aliases[0].expansion.as_deref(), Some("baz"));
+        assert_eq!(
+            alias_alias.aliases[0].name_range,
+            Range::new(Position::new(1, 8), Position::new(1, 11))
+        );
+
+        let alias_unspaced = parse_document("alias\\\n  qux='1'\n");
+        assert_eq!(alias_unspaced.aliases.len(), 1);
+        assert_eq!(alias_unspaced.aliases[0].name, "qux");
+        assert_eq!(alias_unspaced.aliases[0].expansion.as_deref(), Some("1"));
+
+        let fn_assign = parse_document("function \\\n  a=1\n");
+        assert!(fn_assign.functions.is_empty());
+        assert!(fn_assign.variables.is_empty());
+
+        let fn_source = parse_document("function \\\n  source { : }\n");
+        assert!(fn_source.functions.is_empty());
+        assert!(fn_source.sources.is_empty());
+
+        let source_local = parse_document("source \\\n  local a=1\n");
+        assert_eq!(source_local.sources.len(), 1);
+        assert_eq!(source_local.sources[0].path, "local");
+        assert!(source_local.variables.is_empty());
     }
 
     #[test]
