@@ -97,6 +97,8 @@ When `nix` is installed and the hook is not already running inside `nix develop`
 3. **Build**: `cargo build -q`
 4. **Tests**: `cargo test -q --all-targets`
 
+By default, each step buffers its output and prints it only on failure. Set `ZSHCS_HOOK_VERBOSE=1` to stream step output live.
+
 ---
 
 ## 4. GitHub Actions Workflows (`.github/workflows/`)
