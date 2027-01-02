@@ -5,6 +5,7 @@ use tower_lsp::lsp_types::{Position, Range, TextDocumentContentChangeEvent, Url}
 
 use crate::analysis::model::DocumentIndex;
 use crate::analysis::parser::parse_document;
+use crate::analysis::syntax::ends_with_line_continuation;
 
 /// Errors related to document management and synchronization.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -121,8 +122,8 @@ impl DocumentState {
                 .map(|i| i + 1)
                 .unwrap_or(0);
             let prev_line_raw = &self.text[prev_line_start..prev_newline_idx];
-            let prev_line = prev_line_raw.strip_suffix('\r').unwrap_or(prev_line_raw);
-            if line_has_continuation(prev_line) {
+            if ends_with_line_continuation(prev_line_raw) {
+                let prev_line = prev_line_raw.strip_suffix('\r').unwrap_or(prev_line_raw);
                 segments.push(&prev_line[..prev_line.len() - 1]);
                 scan_end = prev_line_start;
             } else {
@@ -144,65 +145,6 @@ impl DocumentState {
         joined.push_str(current_segment);
         Some(joined)
     }
-}
-
-/// Checks whether a single line (without trailing `\r`/`\n`) ends with an unescaped
-/// backslash continuation outside comments and single-quoted strings.
-fn line_has_continuation(line: &str) -> bool {
-    if !line.ends_with('\\') {
-        return false;
-    }
-
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut in_quote: Option<u8> = None;
-    let mut param_brace_depth: usize = 0;
-
-    while i < len {
-        let b = bytes[i];
-
-        if in_quote == Some(b'\'') {
-            if b == b'\'' {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b'\\' {
-            if i + 1 < len {
-                i += 2;
-                continue;
-            }
-            return true;
-        }
-
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
-            }
-        } else if b == b'\'' || b == b'"' || b == b'`' {
-            in_quote = Some(b);
-        } else if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
-            param_brace_depth += 1;
-            i += 2;
-            continue;
-        } else if b == b'}' && param_brace_depth > 0 {
-            param_brace_depth -= 1;
-        } else if param_brace_depth == 0 && b == b'#' {
-            let is_comment_start = i == 0
-                || bytes[i - 1].is_ascii_whitespace()
-                || matches!(bytes[i - 1], b';' | b'&' | b'|' | b'(' | b'`');
-            if is_comment_start {
-                return false;
-            }
-        }
-
-        i += 1;
-    }
-
-    false
 }
 
 /// Thread-safe manager for all open documents.
@@ -825,6 +767,34 @@ mod tests {
     #[case("echo a \\\\\\\nnext", 1, 4, Some("echo a \\\\next"))]
     #[case("echo \\${ # comment \\\nnext", 1, 4, Some("next"))]
     #[case("echo \\\\${#var} \\\nnext", 1, 4, Some("echo \\\\${#var} next"))]
+    #[case("echo a\\;# comment \\\nnext", 1, 4, Some("echo a\\;# comment next"))]
+    #[case("echo a\\ # comment \\\nnext", 1, 4, Some("echo a\\ # comment next"))]
+    #[case(
+        "echo `echo hi`# comment \\\nnext",
+        1,
+        4,
+        Some("echo `echo hi`# comment next")
+    )]
+    #[case("echo }# comment \\\nnext", 1, 4, Some("echo }# comment next"))]
+    #[case("echo `echo hi # comment \\\nnext", 1, 4, Some("next"))]
+    #[case("echo \"`echo hi # comment \\\nnext", 1, 4, Some("next"))]
+    #[case("echo $'a\\'' \\\nnext", 1, 4, Some("echo $'a\\'' next"))]
+    #[case("echo $'unclosed \\\nnext", 1, 4, Some("next"))]
+    #[case(
+        "echo ${x:-{a} #still \\\nnext",
+        1,
+        4,
+        Some("echo ${x:-{a} #still next")
+    )]
+    #[case("echo ${x:-{a}} # comment \\\nnext", 1, 4, Some("next"))]
+    #[case(
+        "echo \"$(echo \" # \")\" \\\nnext",
+        1,
+        4,
+        Some("echo \"$(echo \" # \")\" next")
+    )]
+    #[case("echo $( (echo a)# comment \\\nnext", 1, 4, Some("next"))]
+    #[case("echo hi \\\r\r\nnext", 1, 4, Some("next"))]
     fn test_document_state_get_line_prefix_backslash_continuation(
         #[case] text: &str,
         #[case] line: u32,
@@ -837,15 +807,6 @@ mod tests {
             state.get_line_prefix(Position::new(line, character)),
             expected.map(str::to_string)
         );
-    }
-
-    #[test]
-    fn test_line_has_continuation_escaped_dollar_brace() {
-        assert!(!line_has_continuation(r"echo \${ # comment \"));
-        assert!(!line_has_continuation(r"echo \\\${ # comment \"));
-        assert!(line_has_continuation(r"echo \\${ # not comment } \"));
-        assert!(line_has_continuation(r"echo \\${#var} \"));
-        assert!(!line_has_continuation(r"echo $\{ # comment \"));
     }
 
     #[test]
@@ -1484,49 +1445,6 @@ mod tests {
 mod kani_proofs {
     use super::*;
     use crate::kani_utils::{any_position, any_range, with_any_utf8};
-
-    #[kani::proof]
-    #[kani::unwind(11)]
-    fn kani_fast_line_has_continuation_safety_and_invariants() {
-        with_any_utf8::<8>(|line| {
-            let has_cont = line_has_continuation(line);
-            if has_cont {
-                assert!(line.ends_with('\\'));
-                assert!(line.is_char_boundary(line.len() - 1));
-            }
-            if line.starts_with('#') {
-                assert!(!has_cont);
-            }
-
-            let bytes = line.as_bytes();
-            // Escaped `\${` must not enter parameter-brace depth: a subsequent
-            // comment delimiter + `#` starts a comment, suppressing continuation.
-            if bytes.len() >= 5
-                && bytes[0] == b'\\'
-                && bytes[1] == b'$'
-                && bytes[2] == b'{'
-                && (bytes[3].is_ascii_whitespace() || matches!(bytes[3], b';' | b'&' | b'|' | b'('))
-                && bytes[4] == b'#'
-            {
-                assert!(!has_cont);
-            }
-
-            // Even backslashes (`\\${...}`) must still enter parameter-brace depth
-            // so `#` inside `${...}` is not treated as a comment start.
-            if bytes.len() == 8
-                && bytes[0] == b'\\'
-                && bytes[1] == b'\\'
-                && bytes[2] == b'$'
-                && bytes[3] == b'{'
-                && (bytes[4].is_ascii_whitespace() || matches!(bytes[4], b';' | b'&' | b'|' | b'('))
-                && bytes[5] == b'#'
-                && bytes[6] == b'}'
-                && bytes[7] == b'\\'
-            {
-                assert!(has_cont);
-            }
-        });
-    }
 
     #[kani::proof]
     #[kani::unwind(8)]
