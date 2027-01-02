@@ -2343,6 +2343,7 @@ echo also_not_a_variable
 
     #[test]
     fn test_extract_local_symbols_multiline_with_intermediate_comments() {
+        // In Zsh, `# ... \` terminates the preceding `local \` statement, so VAR_TWO is not local.
         let text = r#"
 local \
     VAR_ONE \
@@ -2352,7 +2353,14 @@ local \
         let syms = extract_local_symbols_from_text(text, Position::new(6, 0));
         let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"VAR_ONE"));
-        assert!(names.contains(&"VAR_TWO"));
+        assert!(!names.contains(&"VAR_TWO"));
+
+        // A bare continuation line (`\`) still continues `local \`.
+        let bare_cont_text = "local \\\n    VAR_A \\\n    \\\n    VAR_B\n";
+        let bare_syms = extract_local_symbols_from_text(bare_cont_text, Position::new(5, 0));
+        let bare_names: Vec<&str> = bare_syms.iter().map(|s| s.name.as_str()).collect();
+        assert!(bare_names.contains(&"VAR_A"));
+        assert!(bare_names.contains(&"VAR_B"));
     }
 
     #[rstest]

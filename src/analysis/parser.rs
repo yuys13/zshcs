@@ -125,54 +125,45 @@ pub fn parse_document(text: &str) -> DocumentIndex {
 
         let stmts = split_line_statements(line);
         if stmts.is_empty() {
-            if has_line_continuation {
-                pending_decl_kw = current_pending_decl_kw;
-                pending_decl_has_global_flag = current_pending_decl_global;
-                pending_function_kw = current_pending_function_kw;
-                pending_for_or_select_kw = current_pending_for_or_select_kw;
-                pending_read_kw = current_pending_read_kw;
-                pending_alias_kw = current_pending_alias_kw;
-                pending_source_kw = current_pending_source_kw;
-            }
             continue;
         }
 
         let num_stmts = stmts.len();
         for (stmt_idx, stmt) in stmts.into_iter().enumerate() {
-            let is_first_stmt = stmt_idx == 0;
+            let continues_prev_line = stmt_idx == 0 && line[..stmt.start_byte].trim().is_empty();
             let is_last_stmt = stmt_idx + 1 == num_stmts;
 
-            let pending_decl_for_this_stmt = if is_first_stmt {
+            let pending_decl_for_this_stmt = if continues_prev_line {
                 current_pending_decl_kw.take()
             } else {
                 None
             };
-            let pending_decl_global_for_this_stmt = if is_first_stmt {
+            let pending_decl_global_for_this_stmt = if continues_prev_line {
                 std::mem::take(&mut current_pending_decl_global)
             } else {
                 false
             };
-            let pending_function_for_this_stmt = if is_first_stmt {
+            let pending_function_for_this_stmt = if continues_prev_line {
                 std::mem::take(&mut current_pending_function_kw)
             } else {
                 false
             };
-            let pending_for_or_select_for_this_stmt = if is_first_stmt {
+            let pending_for_or_select_for_this_stmt = if continues_prev_line {
                 current_pending_for_or_select_kw.take()
             } else {
                 None
             };
-            let pending_read_for_this_stmt = if is_first_stmt {
+            let pending_read_for_this_stmt = if continues_prev_line {
                 std::mem::take(&mut current_pending_read_kw)
             } else {
                 false
             };
-            let pending_alias_for_this_stmt = if is_first_stmt {
+            let pending_alias_for_this_stmt = if continues_prev_line {
                 std::mem::take(&mut current_pending_alias_kw)
             } else {
                 false
             };
-            let pending_source_for_this_stmt = if is_first_stmt {
+            let pending_source_for_this_stmt = if continues_prev_line {
                 std::mem::take(&mut current_pending_source_kw)
             } else {
                 false
@@ -181,27 +172,6 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             let trimmed = stmt.text.trim_start();
             let trimmed_end = trimmed.trim_end();
             if trimmed.is_empty() || trimmed.starts_with('#') {
-                if is_last_stmt && has_line_continuation {
-                    if next_pending_decl_kw.is_none() {
-                        next_pending_decl_kw = pending_decl_for_this_stmt;
-                        next_pending_decl_global = pending_decl_global_for_this_stmt;
-                    }
-                    if !next_pending_function_kw {
-                        next_pending_function_kw = pending_function_for_this_stmt;
-                    }
-                    if next_pending_for_or_select_kw.is_none() {
-                        next_pending_for_or_select_kw = pending_for_or_select_for_this_stmt;
-                    }
-                    if !next_pending_read_kw {
-                        next_pending_read_kw = pending_read_for_this_stmt;
-                    }
-                    if !next_pending_alias_kw {
-                        next_pending_alias_kw = pending_alias_for_this_stmt;
-                    }
-                    if !next_pending_source_kw {
-                        next_pending_source_kw = pending_source_for_this_stmt;
-                    }
-                }
                 continue;
             }
 
@@ -704,16 +674,19 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             if let Some((kw_len, loop_kind)) = for_or_select_kind {
                 let after_kw = &trimmed[kw_len..];
                 let doc_comment = extract_preceding_comment_block(&lines, line_idx);
-                let mut extracted_any = false;
+                let mut reached_header_end = false;
                 for (word_offset, word) in split_words_with_offsets(after_kw) {
-                    if word == "in"
-                        || word == "do"
+                    let word_no_bs = word.trim_end_matches('\\');
+                    let clean_word = word_no_bs.trim_end_matches(';');
+                    if clean_word == "in"
+                        || clean_word == "do"
                         || word.starts_with(';')
                         || word.starts_with('(')
+                        || word.starts_with('{')
                     {
+                        reached_header_end = true;
                         break;
                     }
-                    let clean_word = word.trim_end_matches(';').trim_end_matches('\\');
                     if !clean_word.is_empty()
                         && !clean_word.chars().next().unwrap().is_ascii_digit()
                         && clean_word.chars().all(is_var_ident_char)
@@ -741,16 +714,17 @@ pub fn parse_document(text: &str) -> DocumentIndex {
                             },
                             false,
                         ));
-                        extracted_any = true;
+                        if loop_kind == VariableDeclKind::SelectLoop {
+                            reached_header_end = true;
+                            break;
+                        }
                     }
-                    if word.ends_with(';') {
+                    if word_no_bs.ends_with(';') {
+                        reached_header_end = true;
                         break;
                     }
                 }
-                if is_last_stmt
-                    && has_line_continuation
-                    && (!extracted_any || pending_for_or_select_for_this_stmt.is_some())
-                {
+                if is_last_stmt && has_line_continuation && !reached_header_end {
                     next_pending_for_or_select_kw = Some(loop_kind);
                 }
                 continue;
@@ -1349,6 +1323,343 @@ fn_a() {
         );
         assert_eq!(index.variables[1].kind, VariableDeclKind::Read);
         assert_eq!(index.variables[2].kind, VariableDeclKind::Keyword("local"));
+    }
+
+    #[test]
+    fn test_parse_for_select_continuation_stops_after_header_terminator() {
+        let for_in = parse_document("for \\\nitem in a \\\nb c; do\n  echo $item\ndone\n");
+        let for_in_names: Vec<&str> = for_in.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(for_in_names, vec!["item"]);
+        assert_eq!(for_in.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            for_in.variables[0].name_range,
+            Range::new(Position::new(1, 0), Position::new(1, 4))
+        );
+
+        let select_in = parse_document("select \\\nchoice in a \\\nb c; do\n  break\ndone\n");
+        let select_in_names: Vec<&str> = select_in
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(select_in_names, vec!["choice"]);
+        assert_eq!(select_in.variables[0].kind, VariableDeclKind::SelectLoop);
+        assert_eq!(
+            select_in.variables[0].name_range,
+            Range::new(Position::new(1, 0), Position::new(1, 6))
+        );
+
+        let select_then_for = parse_document("select \\\nchoice in a \\\nfor other in b\n");
+        let stf_names: Vec<&str> = select_then_for
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(stf_names, vec!["choice", "other"]);
+        assert_eq!(
+            select_then_for.variables[0].kind,
+            VariableDeclKind::SelectLoop
+        );
+        assert_eq!(
+            select_then_for.variables[0].name_range,
+            Range::new(Position::new(1, 0), Position::new(1, 6))
+        );
+        assert_eq!(select_then_for.variables[1].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            select_then_for.variables[1].name_range,
+            Range::new(Position::new(2, 4), Position::new(2, 9))
+        );
+
+        for (case, input) in [
+            ("for_in_cont", "for \\\nitem in \\\na b; do\ndone\n"),
+            ("for_in_glued_bs", "for \\\nitem in\\\n a b; do\ndone\n"),
+            ("for_do_cont", "for \\\nitem do \\\necho hi; done\n"),
+            ("for_do_glued_bs", "for \\\nitem do\\\n echo hi; done\n"),
+            ("for_paren_cont", "for \\\nitem (a \\\nb); do\ndone\n"),
+            ("for_brace_cont", "for item {echo mid \\\nhi}\n"),
+            // Defensive synthetic inputs with unclosed `(` where `split_line_statements`
+            // does not split `;`.
+            ("for_semi_in_paren", "for \\\nitem a(b; \\\nc\n"),
+            ("for_semi_in_paren_glued_bs", "for \\\nitem a(b;\\\nc\n"),
+            ("for_in_semi_glued_bs", "for \\\nitem a(x in;\\\nc\n"),
+            (
+                "for_next_line_paren_list",
+                "for item \\\n(a \\\nb); do\ndone\n",
+            ),
+        ] {
+            let parsed = parse_document(input);
+            let names: Vec<&str> = parsed.variables.iter().map(|v| v.name.as_str()).collect();
+            assert_eq!(names, vec!["item"], "unexpected variables for case {case}");
+        }
+    }
+
+    #[test]
+    fn test_parse_for_select_multiline_header_variables_and_leading_delimiter() {
+        let multi_var_for = parse_document("for k \\\nv in 1 2 \\\n3 4; do\n  echo $k $v\ndone\n");
+        let mv_names: Vec<&str> = multi_var_for
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(mv_names, vec!["k", "v"]);
+        assert_eq!(multi_var_for.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            multi_var_for.variables[0].name_range,
+            Range::new(Position::new(0, 4), Position::new(0, 5))
+        );
+        assert_eq!(multi_var_for.variables[1].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            multi_var_for.variables[1].name_range,
+            Range::new(Position::new(1, 0), Position::new(1, 1))
+        );
+
+        let multi_stage_vars = parse_document("for \\\nk \\\nv in 1 2 \\\n3 4; do\ndone\n");
+        let ms_names: Vec<&str> = multi_stage_vars
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(ms_names, vec!["k", "v"]);
+        assert_eq!(
+            multi_stage_vars.variables[0].kind,
+            VariableDeclKind::ForLoop
+        );
+        assert_eq!(
+            multi_stage_vars.variables[0].name_range,
+            Range::new(Position::new(1, 0), Position::new(1, 1))
+        );
+        assert_eq!(
+            multi_stage_vars.variables[1].kind,
+            VariableDeclKind::ForLoop
+        );
+        assert_eq!(
+            multi_stage_vars.variables[1].name_range,
+            Range::new(Position::new(2, 0), Position::new(2, 1))
+        );
+
+        let for_in_next = parse_document("for item \\\nin a \\\nb c; do\ndone\n");
+        let fin_names: Vec<&str> = for_in_next
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(fin_names, vec!["item"]);
+
+        let select_in_next = parse_document("select choice \\\nin a \\\nb c; do\ndone\n");
+        let sin_names: Vec<&str> = select_in_next
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(sin_names, vec!["choice"]);
+        assert_eq!(
+            select_in_next.variables[0].kind,
+            VariableDeclKind::SelectLoop
+        );
+
+        let leading_brace = parse_document("for item \\\n{ a=1; echo hi; }\n");
+        let lb_names: Vec<&str> = leading_brace
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(lb_names, vec!["item", "a"]);
+        assert_eq!(leading_brace.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(leading_brace.variables[1].kind, VariableDeclKind::Direct);
+
+        let multi_leading_brace = parse_document("for \\\nitem \\\n{ a=1; echo hi; }\n");
+        let mlb_names: Vec<&str> = multi_leading_brace
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(mlb_names, vec!["item", "a"]);
+        assert_eq!(
+            multi_leading_brace.variables[0].kind,
+            VariableDeclKind::ForLoop
+        );
+        assert_eq!(
+            multi_leading_brace.variables[1].kind,
+            VariableDeclKind::Direct
+        );
+
+        let leading_semi = parse_document("for \\\nitem \\\n; echo hi\n");
+        let ls_names: Vec<&str> = leading_semi
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(ls_names, vec!["item"]);
+        assert_eq!(leading_semi.variables[0].kind, VariableDeclKind::ForLoop);
+
+        let select_multi_cont = parse_document("select k \\\nv in 1 2; do break; done\n");
+        let smc_names: Vec<&str> = select_multi_cont
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(smc_names, vec!["k"]);
+        assert_eq!(
+            select_multi_cont.variables[0].kind,
+            VariableDeclKind::SelectLoop
+        );
+        assert_eq!(
+            select_multi_cont.variables[0].name_range,
+            Range::new(Position::new(0, 7), Position::new(0, 8))
+        );
+
+        let select_multi_single = parse_document("select a b in 1 2; do break; done\n");
+        let sms_names: Vec<&str> = select_multi_single
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(sms_names, vec!["a"]);
+        assert_eq!(
+            select_multi_single.variables[0].kind,
+            VariableDeclKind::SelectLoop
+        );
+        assert_eq!(
+            select_multi_single.variables[0].name_range,
+            Range::new(Position::new(0, 7), Position::new(0, 8))
+        );
+
+        for (case, input) in [
+            ("indented_brace", "for item \\\n  { a=1; echo hi; }\n"),
+            ("glued_brace", "for item \\\n{a=1; echo hi;}\n"),
+        ] {
+            let parsed = parse_document(input);
+            let names: Vec<&str> = parsed.variables.iter().map(|v| v.name.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["item", "a"],
+                "unexpected variables for case {case}"
+            );
+            assert_eq!(parsed.variables[0].kind, VariableDeclKind::ForLoop);
+            assert_eq!(parsed.variables[1].kind, VariableDeclKind::Direct);
+        }
+
+        let local_leading_semi = parse_document("local \\\n; x=1\n");
+        let lls_names: Vec<&str> = local_leading_semi
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(lls_names, vec!["x"]);
+        assert_eq!(
+            local_leading_semi.variables[0].kind,
+            VariableDeclKind::Direct
+        );
+
+        let read_leading_brace = parse_document("read \\\n{ x=1; }\n");
+        let rlb_names: Vec<&str> = read_leading_brace
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(rlb_names, vec!["x"]);
+        assert_eq!(
+            read_leading_brace.variables[0].kind,
+            VariableDeclKind::Direct
+        );
+
+        let source_leading_semi = parse_document("source \\\n; foo.zsh\n");
+        assert!(source_leading_semi.sources.is_empty());
+
+        let alias_leading_semi = parse_document("alias \\\n; x=1\n");
+        assert!(alias_leading_semi.aliases.is_empty());
+        let als_names: Vec<&str> = alias_leading_semi
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(als_names, vec!["x"]);
+        assert_eq!(
+            alias_leading_semi.variables[0].kind,
+            VariableDeclKind::Direct
+        );
+
+        let fn_leading_semi = parse_document("function \\\n; foo\n");
+        assert!(fn_leading_semi.functions.is_empty());
+
+        let local_global_leading_semi = parse_document("fn_a() {\n  local -g \\\n  ; x=1\n}\n");
+        let lgls_names: Vec<&str> = local_global_leading_semi
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(lgls_names, vec!["x"]);
+        assert_eq!(
+            local_global_leading_semi.variables[0].kind,
+            VariableDeclKind::Direct
+        );
+        assert!(!local_global_leading_semi.variables[0].is_function_local);
+    }
+
+    #[test]
+    fn test_parse_for_select_comment_backslash_does_not_continue() {
+        let for_comment_cmd = parse_document("for item # comment \\\necho hi\n");
+        let fc_names: Vec<&str> = for_comment_cmd
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(fc_names, vec!["item"]);
+        assert_eq!(for_comment_cmd.variables[0].kind, VariableDeclKind::ForLoop);
+
+        let for_comment_assign = parse_document("for item # comment \\\nx=1\n");
+        let fa_names: Vec<&str> = for_comment_assign
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(fa_names, vec!["item", "x"]);
+        assert_eq!(
+            for_comment_assign.variables[0].kind,
+            VariableDeclKind::ForLoop
+        );
+        assert_eq!(
+            for_comment_assign.variables[1].kind,
+            VariableDeclKind::Direct
+        );
+
+        let for_brace_comment = parse_document("for \\\nitem \\\n{ # comment \\\na=1\n");
+        let fb_names: Vec<&str> = for_brace_comment
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(fb_names, vec!["item", "a"]);
+        assert_eq!(
+            for_brace_comment.variables[0].kind,
+            VariableDeclKind::ForLoop
+        );
+        assert_eq!(
+            for_brace_comment.variables[1].kind,
+            VariableDeclKind::Direct
+        );
+
+        let for_semi_comment = parse_document("for \\\nitem \\\n; # comment \\\na=1\n");
+        let fs_names: Vec<&str> = for_semi_comment
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(fs_names, vec!["item", "a"]);
+        assert_eq!(
+            for_semi_comment.variables[0].kind,
+            VariableDeclKind::ForLoop
+        );
+        assert_eq!(for_semi_comment.variables[1].kind, VariableDeclKind::Direct);
+
+        let local_comment = parse_document("local \\\n# comment \\\na=1\n");
+        let lc_names: Vec<&str> = local_comment
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(lc_names, vec!["a"]);
+        assert_eq!(local_comment.variables[0].kind, VariableDeclKind::Direct);
     }
 }
 
