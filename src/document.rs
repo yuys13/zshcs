@@ -109,42 +109,64 @@ impl DocumentState {
     /// Retrieves the text on the line of `position` from the start of the line up to `position`,
     /// joining any preceding backslash-continued lines.
     pub fn get_line_prefix(&self, position: Position) -> Option<String> {
-        let offset = position_to_byte_offset(&self.text, position)?;
-        let line_start = self.text[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        let current_segment = &self.text[line_start..offset];
-
-        let mut segments: Vec<&str> = Vec::new();
-        let mut scan_end = line_start;
-        while scan_end > 0 {
-            let prev_newline_idx = scan_end - 1;
-            let prev_line_start = self.text[..prev_newline_idx]
-                .rfind('\n')
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            let prev_line_raw = &self.text[prev_line_start..prev_newline_idx];
-            if ends_with_line_continuation(prev_line_raw) {
-                let prev_line = prev_line_raw.strip_suffix('\r').unwrap_or(prev_line_raw);
-                segments.push(&prev_line[..prev_line.len() - 1]);
-                scan_end = prev_line_start;
-            } else {
-                break;
-            }
-        }
-
-        if segments.is_empty() {
-            return Some(current_segment.to_string());
-        }
-
-        segments.reverse();
-        let total_len: usize =
-            segments.iter().map(|s| s.len()).sum::<usize>() + current_segment.len();
-        let mut joined = String::with_capacity(total_len);
-        for seg in segments {
-            joined.push_str(seg);
-        }
-        joined.push_str(current_segment);
-        Some(joined)
+        line_prefix_at(&self.text, position)
     }
+}
+
+fn rfind_newline(bytes: &[u8]) -> Option<usize> {
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        if bytes[i] == b'\n' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn line_prefix_current_segment(text: &str, position: Position) -> Option<(usize, &str)> {
+    let offset = position_to_byte_offset(text, position)?;
+    let line_start = rfind_newline(&text.as_bytes()[..offset]).map_or(0, |i| i + 1);
+    Some((line_start, &text[line_start..offset]))
+}
+
+fn prev_continued_line_segment(text: &str, line_start: usize) -> Option<(usize, &str)> {
+    if line_start == 0 {
+        return None;
+    }
+    let prev_newline_idx = line_start - 1;
+    let prev_line_start = rfind_newline(&text.as_bytes()[..prev_newline_idx]).map_or(0, |i| i + 1);
+    let prev_line_raw = &text[prev_line_start..prev_newline_idx];
+    if ends_with_line_continuation(prev_line_raw) {
+        let prev_line = prev_line_raw.strip_suffix('\r').unwrap_or(prev_line_raw);
+        Some((prev_line_start, &prev_line[..prev_line.len() - 1]))
+    } else {
+        None
+    }
+}
+
+fn line_prefix_at(text: &str, position: Position) -> Option<String> {
+    let (line_start, current_segment) = line_prefix_current_segment(text, position)?;
+
+    let mut segments: Vec<&str> = Vec::new();
+    let mut scan_end = line_start;
+    while let Some((prev_line_start, prev_seg)) = prev_continued_line_segment(text, scan_end) {
+        segments.push(prev_seg);
+        scan_end = prev_line_start;
+    }
+
+    if segments.is_empty() {
+        return Some(current_segment.to_string());
+    }
+
+    segments.reverse();
+    let total_len: usize = segments.iter().map(|s| s.len()).sum::<usize>() + current_segment.len();
+    let mut joined = String::with_capacity(total_len);
+    for seg in segments {
+        joined.push_str(seg);
+    }
+    joined.push_str(current_segment);
+    Some(joined)
 }
 
 /// Thread-safe manager for all open documents.
@@ -1561,5 +1583,148 @@ mod kani_proofs {
                 assert!(o1 <= o2);
             }
         });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn kani_fast_get_line_prefix_step_safety_and_invariants() {
+        with_any_utf8::<5>(|text| {
+            let bytes = text.as_bytes();
+            let mut newline_count: u32 = 0;
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\n' {
+                    newline_count += 1;
+                }
+                i += 1;
+            }
+
+            let pos = any_position();
+            match line_prefix_current_segment(text, pos) {
+                Some((line_start, seg)) => {
+                    assert!(pos.line <= newline_count);
+                    assert!(line_start <= text.len());
+                    assert!(text.is_char_boundary(line_start));
+                    assert!(line_start + seg.len() <= text.len());
+                    assert!(text.is_char_boundary(line_start + seg.len()));
+                    let seg_bytes = seg.as_bytes();
+                    let mut j = 0;
+                    while j < seg_bytes.len() {
+                        assert_ne!(seg_bytes[j], b'\n');
+                        j += 1;
+                    }
+                    if pos == Position::new(0, 0) {
+                        assert!(seg.is_empty());
+                    }
+                    if pos.line == 0 {
+                        assert_eq!(line_start, 0);
+                        assert_eq!(prev_continued_line_segment(text, line_start), None);
+                    } else {
+                        assert!(line_start > 0 && bytes[line_start - 1] == b'\n');
+                        let prev = prev_continued_line_segment(text, line_start);
+                        if let Some((prev_start, prev_seg)) = prev {
+                            assert!(prev_start < line_start);
+                            assert!(text.is_char_boundary(prev_start));
+                            assert!(prev_start + prev_seg.len() < line_start);
+                            assert!(text.is_char_boundary(prev_start + prev_seg.len()));
+                            let pbytes = prev_seg.as_bytes();
+                            let mut k = 0;
+                            while k < pbytes.len() {
+                                assert_ne!(pbytes[k], b'\n');
+                                k += 1;
+                            }
+                        }
+                        if (text == "a\\\nb" || text == "a\\\r\nb") && pos.line == 1 {
+                            assert_eq!(prev, Some((0, "a")));
+                        }
+                        if text == "#\\\nb" && pos.line == 1 {
+                            assert_eq!(prev, None);
+                        }
+                    }
+                }
+                None => {
+                    assert!(pos.line > newline_count);
+                }
+            }
+        });
+    }
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn kani_deep_get_line_prefix_multiline_shell_symbols() {
+        const ALPHABET: [u8; 8] = [b'a', b'\\', b'\n', b'\r', b'#', b'\'', b'"', b' '];
+        let mut buf = [0u8; 7];
+        let mut idx = 0;
+        while idx < buf.len() {
+            buf[idx] = ALPHABET[(kani::any::<u8>() & 0x07) as usize];
+            idx += 1;
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        // SAFETY: `ALPHABET` contains only ASCII bytes.
+        let text = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let bytes = text.as_bytes();
+        let mut newline_count: u32 = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' {
+                newline_count += 1;
+            }
+            i += 1;
+        }
+
+        let pos = any_position();
+        match line_prefix_current_segment(text, pos) {
+            Some((line_start, seg)) => {
+                assert!(pos.line <= newline_count);
+                assert!(line_start <= len);
+                assert!(line_start + seg.len() <= len);
+                if pos == Position::new(0, 0) {
+                    assert!(seg.is_empty());
+                }
+                if pos.line > 0 {
+                    let step1 = prev_continued_line_segment(text, line_start);
+                    let step2 = if let Some((p1_start, p1_seg)) = step1 {
+                        assert!(p1_start < line_start);
+                        assert!(p1_start + p1_seg.len() < line_start);
+                        let p1_bytes = p1_seg.as_bytes();
+                        let mut k = 0;
+                        while k < p1_bytes.len() {
+                            assert_ne!(p1_bytes[k], b'\n');
+                            k += 1;
+                        }
+                        let s2 = prev_continued_line_segment(text, p1_start);
+                        if let Some((p2_start, p2_seg)) = s2 {
+                            assert!(p2_start < p1_start);
+                            assert!(p2_start + p2_seg.len() < p1_start);
+                            let p2_bytes = p2_seg.as_bytes();
+                            let mut m = 0;
+                            while m < p2_bytes.len() {
+                                assert_ne!(p2_bytes[m], b'\n');
+                                m += 1;
+                            }
+                        }
+                        s2
+                    } else {
+                        None
+                    };
+
+                    if text == "a\\\na\\\na" && pos.line == 2 {
+                        assert_eq!(step1, Some((3, "a")));
+                        assert_eq!(step2, Some((0, "a")));
+                    }
+                    if text == "a\\\r\na" && pos.line == 1 {
+                        assert_eq!(step1, Some((0, "a")));
+                    }
+                    if text == "#\\\na\\\na" && pos.line == 2 {
+                        assert_eq!(step1, Some((3, "a")));
+                        assert_eq!(step2, None);
+                    }
+                }
+            }
+            None => {
+                assert!(pos.line > newline_count);
+            }
+        }
     }
 }
