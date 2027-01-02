@@ -199,8 +199,43 @@ pub fn skip_flags(input: &str) -> &str {
     rest
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineContQuote {
+    None,
+    Single,
+    AnsiC,
+    Double,
+}
+
+#[inline]
+fn find_closing_backtick(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Checks whether a single line (with optional trailing `\r`) ends with an unescaped
-/// line continuation backslash outside `#` comments and single-quoted strings.
+/// line continuation backslash outside `#` comments, single-quoted strings, and
+/// ANSI-C `$'...'` strings.
+///
+/// Tracks single quotes, ANSI-C `$'...'` quotes, double quotes, backticks (including
+/// unclosed backticks and double-quoted backticks), `${...}` parameter expansions with
+/// nested braces, nested `$(...)` / `"$(...)"` / `$( (...) )` command substitutions
+/// (up to 16 frames, reusing `push_cmd_sub_frame`), backslash escapes, and
+/// `is_comment_preceding_delim`-guarded `#` comment starts.
+///
+/// Known limitations: `extended_glob` qualifiers (`(#qN)`), argument-position `{#...`,
+/// and unmatched/nested double quotes inside `"${...}"` are not fully modeled without
+/// a full Zsh grammar parser.
 pub fn ends_with_line_continuation(line: &str) -> bool {
     let line = line.strip_suffix('\r').unwrap_or(line);
     if !line.ends_with('\\') {
@@ -210,50 +245,155 @@ pub fn ends_with_line_continuation(line: &str) -> bool {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut i = 0;
-    let mut in_quote: Option<u8> = None;
+    let mut quote = LineContQuote::None;
     let mut param_brace_depth: usize = 0;
+    let mut cmd_sub_depth: u8 = 0;
+    let mut restore_double_stack: u16 = 0;
+    let mut paren_frame_stack: u16 = 0;
+    let mut can_start_comment = true;
 
     while i < len {
         let b = bytes[i];
 
-        if in_quote == Some(b'\'') {
-            if b == b'\'' {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b'\\' {
+        if b == b'\\' && quote != LineContQuote::Single {
             if i + 1 < len {
+                can_start_comment = false;
                 i += 2;
                 continue;
             }
-            return true;
+            return quote != LineContQuote::AnsiC;
         }
 
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
+        match quote {
+            LineContQuote::Single | LineContQuote::AnsiC => {
+                if b == b'\'' {
+                    quote = LineContQuote::None;
+                    can_start_comment = false;
+                }
             }
-        } else if b == b'\'' || b == b'"' || b == b'`' {
-            in_quote = Some(b);
-        } else if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
-            param_brace_depth += 1;
-            i += 2;
-            continue;
-        } else if b == b'}' && param_brace_depth > 0 {
-            param_brace_depth -= 1;
-        } else if param_brace_depth == 0 && b == b'#' {
-            let is_comment_start = i == 0
-                || bytes[i - 1].is_ascii_whitespace()
-                || matches!(
-                    bytes[i - 1],
-                    b';' | b'&' | b'|' | b'(' | b')' | b'`' | b'{' | b'}'
-                );
-            if is_comment_start {
-                return false;
-            }
+            LineContQuote::Double => match b {
+                b'"' => {
+                    quote = LineContQuote::None;
+                    can_start_comment = false;
+                }
+                b'`' => {
+                    if let Some(close_idx) = find_closing_backtick(bytes, i + 1) {
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    quote = LineContQuote::None;
+                    param_brace_depth = 0;
+                    cmd_sub_depth = 0;
+                    restore_double_stack = 0;
+                    paren_frame_stack = 0;
+                    can_start_comment = true;
+                }
+                b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                    if !push_cmd_sub_frame(
+                        &mut cmd_sub_depth,
+                        &mut restore_double_stack,
+                        &mut paren_frame_stack,
+                        true,
+                        false,
+                    ) {
+                        return false;
+                    }
+                    quote = LineContQuote::None;
+                    can_start_comment = true;
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            },
+            LineContQuote::None => match b {
+                b'\'' => {
+                    quote = LineContQuote::Single;
+                    can_start_comment = false;
+                }
+                b'"' => {
+                    quote = LineContQuote::Double;
+                    can_start_comment = false;
+                }
+                b'`' => {
+                    if let Some(close_idx) = find_closing_backtick(bytes, i + 1) {
+                        can_start_comment = false;
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    param_brace_depth = 0;
+                    cmd_sub_depth = 0;
+                    restore_double_stack = 0;
+                    paren_frame_stack = 0;
+                    can_start_comment = true;
+                }
+                b'$' if i + 1 < len && bytes[i + 1] == b'\'' => {
+                    quote = LineContQuote::AnsiC;
+                    can_start_comment = false;
+                    i += 2;
+                    continue;
+                }
+                b'$' if i + 1 < len && bytes[i + 1] == b'{' => {
+                    param_brace_depth += 1;
+                    can_start_comment = false;
+                    i += 2;
+                    continue;
+                }
+                b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
+                    if !push_cmd_sub_frame(
+                        &mut cmd_sub_depth,
+                        &mut restore_double_stack,
+                        &mut paren_frame_stack,
+                        false,
+                        false,
+                    ) {
+                        return false;
+                    }
+                    can_start_comment = true;
+                    i += 2;
+                    continue;
+                }
+                b'(' if cmd_sub_depth > 0 => {
+                    if !push_cmd_sub_frame(
+                        &mut cmd_sub_depth,
+                        &mut restore_double_stack,
+                        &mut paren_frame_stack,
+                        false,
+                        true,
+                    ) {
+                        return false;
+                    }
+                    can_start_comment = true;
+                }
+                b')' if cmd_sub_depth > 0 => {
+                    let was_double = (restore_double_stack & 1) != 0;
+                    let was_paren = (paren_frame_stack & 1) != 0;
+                    restore_double_stack >>= 1;
+                    paren_frame_stack >>= 1;
+                    cmd_sub_depth -= 1;
+                    if was_double {
+                        quote = LineContQuote::Double;
+                    }
+                    can_start_comment = was_paren;
+                }
+                b'{' => {
+                    if param_brace_depth > 0 {
+                        param_brace_depth += 1;
+                        can_start_comment = false;
+                    } else {
+                        can_start_comment = true;
+                    }
+                }
+                b'}' => {
+                    param_brace_depth = param_brace_depth.saturating_sub(1);
+                    can_start_comment = false;
+                }
+                b'#' if param_brace_depth == 0 && can_start_comment => {
+                    return false;
+                }
+                _ => {
+                    can_start_comment = is_comment_preceding_delim(b);
+                }
+            },
         }
 
         i += 1;
@@ -1799,11 +1939,55 @@ mod tests {
             ("{# comment \\", false),
             (";# comment \\", false),
             ("echo foo#bar \\", true),
+            // Escaped delimiters before `#` must not start a comment.
+            (r"echo a\;# comment \", true),
+            (r"echo a\ # comment \", true),
+            (r"echo a\(# comment \", true),
+            (r"echo a\\;# comment \", false),
+            // Closed backticks and `}` do not start a comment before `#`.
+            ("echo `echo hi`# comment \\", true),
+            ("echo }# comment \\", true),
+            // Unclosed backtick inner `#` comments terminate continuation.
+            ("echo `echo hi # comment \\", false),
+            ("echo `echo hi # comment` \\", true),
+            ("echo \"`echo hi # comment`\" \\", true),
+            ("echo \"`echo hi # comment`\" # real \\", false),
+            ("echo \"`echo hi # comment \\", false),
+            ("echo \"`echo hi \\", true),
+            ("echo `echo '# not comment' \\", true),
+            (r"echo `echo \`echo a\` # comment \", false),
+            // ANSI-C `$'...'` quotes respect backslash escapes.
+            (r"echo $'a\'' \", true),
+            (r"echo $'a\' # not comment' \", true),
+            (r"echo $'a\\' # comment \", false),
+            (r"echo $'unclosed \", false),
+            (r"echo \$'a' # comment \", false),
+            // Nested braces in `${...}` and nested command substitutions.
+            ("echo ${x:-{a} #still \\", true),
+            ("echo ${x:-{a}} # comment \\", false),
+            ("echo ${x:-\"a}\" #still \\", true),
+            ("echo \"$(echo \" # \")\" \\", true),
+            ("echo $(echo a)# comment \\", true),
+            ("echo $( (echo a)# comment \\", false),
+            ("echo $( (echo a) ) \\", true),
+            ("echo \\\"# comment \\", true),
         ] {
             assert_eq!(
                 ends_with_line_continuation(input),
                 expected,
                 "unexpected continuation result for {input:?}"
+            );
+        }
+
+        // Guard against command-substitution depth stack overflow at all 3 push sites.
+        for deep in [
+            format!("{}\\", "\"$(".repeat(17)),
+            format!("{}\\", "$(".repeat(17)),
+            format!("$( {}\\", "(".repeat(16)),
+        ] {
+            assert!(
+                !ends_with_line_continuation(&deep),
+                "expected depth overflow guard to return false for {deep:?}"
             );
         }
     }
