@@ -601,18 +601,36 @@ echo "$VAR"
 
     #[test]
     fn test_find_definition_surrogate_pairs() {
-        // '🎉' is 4 bytes UTF-8, 2 UTF-16 code units
-        let text = "🎉_emoji_var=\"celebrate\"\necho $🎉_emoji_var/test\n";
+        // '𠮷' (U+20BB7) is 4 bytes UTF-8, 2 UTF-16 code units, and valid in Zsh variable names
+        let var_text = "𠮷_surrogate_var=\"ok\"\necho $𠮷_surrogate_var/test\n";
         let uri = Url::parse("file:///emoji.zsh").unwrap();
 
-        let def = find_definition(text, &uri, Position::new(1, 8)).unwrap();
-        if let GotoDefinitionResponse::Scalar(loc) = def {
+        let def_var = find_definition(var_text, &uri, Position::new(1, 8)).unwrap();
+        if let GotoDefinitionResponse::Scalar(loc) = def_var {
             assert_eq!(loc.range.start, Position::new(0, 0));
-            // 🎉 is 2 units + "_emoji_var" is 10 units = 12 UTF-16 code units
-            assert_eq!(loc.range.end, Position::new(0, 12));
+            // 𠮷 is 2 units + "_surrogate_var" is 14 units = 16 UTF-16 code units
+            assert_eq!(loc.range.end, Position::new(0, 16));
         } else {
-            panic!("Expected Scalar response for emoji variable");
+            panic!("Expected Scalar response for surrogate-pair variable");
         }
+
+        // '🎉' is 4 bytes UTF-8, 2 UTF-16 code units, and valid in Zsh function names
+        let fn_text = "🎉_emoji_fn() { : }\n🎉_emoji_fn\n";
+        let def_fn = find_definition(fn_text, &uri, Position::new(1, 4)).unwrap();
+        if let GotoDefinitionResponse::Scalar(loc) = def_fn {
+            assert_eq!(loc.range.start, Position::new(0, 0));
+            // 🎉 is 2 units + "_emoji_fn" is 9 units = 11 UTF-16 code units
+            assert_eq!(loc.range.end, Position::new(0, 11));
+        } else {
+            panic!("Expected Scalar response for emoji function");
+        }
+
+        // Invalid emoji variable assignment must not resolve as a variable definition
+        let invalid_var_text = "🎉_emoji_var=\"bad\"\necho $🎉_emoji_var/test\n";
+        assert_eq!(
+            find_definition(invalid_var_text, &uri, Position::new(1, 8)),
+            None
+        );
     }
 
     #[test]

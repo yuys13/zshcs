@@ -303,14 +303,15 @@ alias gs='git status' gd='git diff'
     fn test_extract_multibyte_and_emoji_coordinates() {
         let uri = dummy_uri();
         let text = r#"
-# Multibyte Kanji and surrogate pair emoji
+# Multibyte Kanji, non-BMP surrogate-pair variable, and emoji function
 日本語関数() {
     local 変数="値"
-    local 🍣="sushi"
+    local 𠮷="yoshi"
 }
+🍣() { : }
 "#;
         let symbols = extract_document_symbols(text, &uri);
-        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols.len(), 2);
         let func = &symbols[0];
         assert_eq!(func.name, "日本語関数");
         assert_eq!(func.kind, SymbolKind::FUNCTION);
@@ -319,12 +320,20 @@ alias gs='git status' gd='git diff'
         assert_eq!(children.len(), 2);
         assert_eq!(children[0].name, "変数");
         assert_eq!(children[0].kind, SymbolKind::VARIABLE);
-        assert_eq!(children[1].name, "🍣");
+        assert_eq!(children[1].name, "𠮷");
         assert_eq!(children[1].kind, SymbolKind::VARIABLE);
 
-        // UTF-16 coordinate assertion for 🍣 (2 UTF-16 code units)
+        // UTF-16 coordinate assertion for 𠮷 (2 UTF-16 code units)
         assert_eq!(
             children[1].selection_range.end.character - children[1].selection_range.start.character,
+            2
+        );
+
+        let emoji_func = &symbols[1];
+        assert_eq!(emoji_func.name, "🍣");
+        assert_eq!(emoji_func.kind, SymbolKind::FUNCTION);
+        assert_eq!(
+            emoji_func.selection_range.end.character - emoji_func.selection_range.start.character,
             2
         );
     }
