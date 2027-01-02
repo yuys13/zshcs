@@ -21,14 +21,34 @@ if [[ -z "${IN_NIX_SHELL:-}" && -z "${__ZSHCS_HOOK_REEXEC:-}" ]] && command -v n
 fi
 
 CURRENT_LOG_FILE=""
+CURRENT_STEP_LABEL=""
+CURRENT_CHILD_PID=""
 cleanup_log() {
     if [[ -n "${CURRENT_LOG_FILE:-}" ]]; then
         rm -f "$CURRENT_LOG_FILE"
+        CURRENT_LOG_FILE=""
     fi
 }
+handle_interrupt() {
+    local rc="$1"
+    trap - HUP INT TERM
+    if [[ -n "${CURRENT_CHILD_PID:-}" ]]; then
+        kill "$CURRENT_CHILD_PID" 2>/dev/null || true
+        wait "$CURRENT_CHILD_PID" 2>/dev/null || true
+        CURRENT_CHILD_PID=""
+    fi
+    if [[ -n "${CURRENT_STEP_LABEL:-}" ]]; then
+        echo "INTERRUPTED"
+        echo "Interrupted during: $CURRENT_STEP_LABEL" >&2
+        CURRENT_STEP_LABEL=""
+    fi
+    cleanup_log
+    exit "$rc"
+}
 trap cleanup_log EXIT
-trap 'cleanup_log; exit 130' INT
-trap 'cleanup_log; exit 143' TERM
+trap 'handle_interrupt 129' HUP
+trap 'handle_interrupt 130' INT
+trap 'handle_interrupt 143' TERM
 
 run_step() {
     local label="$1"
@@ -42,16 +62,21 @@ run_step() {
     local log_file
     log_file="$(mktemp "${TMPDIR:-/tmp}/zshcs_pre_commit.XXXXXX")"
     CURRENT_LOG_FILE="$log_file"
-    if "$@" >"$log_file" 2>&1; then
-        rm -f "$log_file"
-        CURRENT_LOG_FILE=""
-        echo "$label... ok"
+    CURRENT_STEP_LABEL="$label"
+    printf "%s... " "$label"
+    "$@" >"$log_file" 2>&1 &
+    CURRENT_CHILD_PID=$!
+    local rc=0
+    wait "$CURRENT_CHILD_PID" || rc=$?
+    CURRENT_CHILD_PID=""
+    CURRENT_STEP_LABEL=""
+    if [[ "$rc" -eq 0 ]]; then
+        cleanup_log
+        echo "ok"
     else
-        local rc=$?
-        echo "$label... FAILED" >&2
+        echo "FAILED"
         cat "$log_file" >&2
-        rm -f "$log_file"
-        CURRENT_LOG_FILE=""
+        cleanup_log
         return "$rc"
     fi
 }

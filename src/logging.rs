@@ -52,7 +52,12 @@ pub fn init_logging() {
 /// Returns an error if the subscriber could not be registered (e.g., if a global
 /// default subscriber has already been set).
 pub fn try_init_logging() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let filter = create_env_filter();
+    try_init_logging_with_filter(create_env_filter())
+}
+
+pub(crate) fn try_init_logging_with_filter(
+    filter: EnvFilter,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -120,8 +125,10 @@ mod tests {
 
     #[test]
     fn test_init_logging_idempotent() {
-        let mut env = crate::test_utils::EnvLock::acquire();
-        env.set("ZSHCS_LOG", "off");
+        let _env = crate::test_utils::EnvLock::acquire();
+        if std::env::var_os("ZSHCS_LOG").is_none() && std::env::var_os("RUST_LOG").is_none() {
+            let _ = try_init_logging_with_filter(EnvFilter::new("off"));
+        }
         // Calling init_logging multiple times should not panic
         init_logging();
         init_logging();

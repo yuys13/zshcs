@@ -44,7 +44,7 @@ To conserve LLM context window and prevent redundant execution:
   lengthy output lists that consume context.
 - **Quiet Non-TTY CLI Polling**: Avoid raw `gh pr checks --watch` / `gh run watch`
   stdout dumps in non-TTY shells; silence the watch loop and emit a single compact
-  JSON summary (e.g., `gh pr checks <PR> --watch -i 30 >/dev/null 2>&1; rc=$?; gh pr checks <PR> --json name,bucket,state,link --jq '.[] | if .bucket == "fail" then "\(.bucket)\t\(.name)\t\(.state)\t\(.link)" else "\(.bucket)\t\(.name)\t\(.state)" end'; exit $rc`).
+  TSV summary (e.g., `(gh pr checks <PR> --watch -i 30 >/dev/null 2>&1; rc=$?; gh pr checks <PR> --json name,bucket,state,link --jq '.[] | if .bucket == "fail" or .bucket == "cancel" then "\(.bucket)\t\(.name)\t\(.state)\t\(.link)" else "\(.bucket)\t\(.name)\t\(.state)" end'; exit $rc)`).
   Filter `gh pr view --comments` (`--json comments --jq '.comments[-2:][]'`) and
   `gh run view --log` (`--log-failed | tail -n 80`).
 

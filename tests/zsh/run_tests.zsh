@@ -154,7 +154,7 @@ test_completion_hooks_and_options() {
 # Test 6: Capture Script Interactive Zpty Completion End-to-End
 # ------------------------------------------------------------------------------
 test_capture_script_e2e() {
-    local capture_cache="$TEST_TMPDIR/cache"
+    local capture_cache="$TEST_TMPDIR/capture_e2e_cache"
     mkdir -p "$capture_cache"
 
     # Spawn capture.zsh via zsh subshell and feed commands via coproc / pipe
@@ -400,9 +400,12 @@ test_capture_script_missing_rc_empty_input_and_eof() {
     mkdir -p "$eof_cache"
     local tiny_bin="$TEST_TMPDIR/tiny_bin"
     mkdir -p "$tiny_bin"
-    local zsh_bin
-    zsh_bin=$(command -v zsh)
-    ln -sf "$zsh_bin" "$tiny_bin/zsh"
+    local cmd cmd_bin
+    for cmd in zsh mv mkdir; do
+        cmd_bin=$(whence -p "$cmd") || { print -u2 "Required command not found in PATH: $cmd"; return 1; }
+        [[ "$cmd_bin" == /* ]] || { print -u2 "Expected absolute path for $cmd, got: $cmd_bin"; return 1; }
+        ln -sf "$cmd_bin" "$tiny_bin/$cmd"
+    done
     local out_eof
     out_eof=$(PATH="$tiny_bin" ZSHCS_CACHE_DIR="$eof_cache" zsh --no-rcs "$CAPTURE_SCRIPT" <<< "input:") || {
         print -u2 "Expected clean exit 0 on EOF after empty input:"
