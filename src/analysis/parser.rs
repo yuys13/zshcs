@@ -1271,6 +1271,68 @@ fn_a() {
             Range::new(Position::new(1, 7), Position::new(1, 13))
         );
     }
+
+    #[test]
+    fn test_parse_for_select_multiline_and_multi_statement_continuation() {
+        let multi_stmt_for = parse_document("for \\\nfor item in a; for other in b");
+        assert_eq!(multi_stmt_for.variables.len(), 2);
+        let item_range = Range::new(Position::new(1, 4), Position::new(1, 8));
+        assert_eq!(multi_stmt_for.variables[0].name, "item");
+        assert_eq!(multi_stmt_for.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(multi_stmt_for.variables[0].name_range, item_range);
+        assert_eq!(multi_stmt_for.variables[0].full_range, item_range);
+        let other_range = Range::new(Position::new(1, 19), Position::new(1, 24));
+        assert_eq!(multi_stmt_for.variables[1].name, "other");
+        assert_eq!(multi_stmt_for.variables[1].kind, VariableDeclKind::ForLoop);
+        assert_eq!(multi_stmt_for.variables[1].name_range, other_range);
+        assert_eq!(multi_stmt_for.variables[1].full_range, other_range);
+
+        let multi_stmt_select = parse_document("select \\\nfor choice in a; for other in b");
+        assert_eq!(multi_stmt_select.variables.len(), 2);
+        assert_eq!(multi_stmt_select.variables[0].name, "choice");
+        assert_eq!(
+            multi_stmt_select.variables[0].kind,
+            VariableDeclKind::SelectLoop
+        );
+        assert_eq!(
+            multi_stmt_select.variables[0].name_range,
+            Range::new(Position::new(1, 4), Position::new(1, 10))
+        );
+        assert_eq!(multi_stmt_select.variables[1].name, "other");
+        assert_eq!(
+            multi_stmt_select.variables[1].kind,
+            VariableDeclKind::ForLoop
+        );
+        assert_eq!(
+            multi_stmt_select.variables[1].name_range,
+            Range::new(Position::new(1, 21), Position::new(1, 26))
+        );
+
+        let multi_stage_for = parse_document("for \\\nfor \\\nitem in a");
+        assert_eq!(multi_stage_for.variables.len(), 1);
+        let stage_for_range = Range::new(Position::new(2, 0), Position::new(2, 4));
+        assert_eq!(multi_stage_for.variables[0].name, "item");
+        assert_eq!(multi_stage_for.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(multi_stage_for.variables[0].name_range, stage_for_range);
+        assert_eq!(multi_stage_for.variables[0].full_range, stage_for_range);
+
+        let multi_stage_select = parse_document("select \\\nfor \\\nselect choice in one two");
+        assert_eq!(multi_stage_select.variables.len(), 1);
+        let stage_select_range = Range::new(Position::new(2, 7), Position::new(2, 13));
+        assert_eq!(multi_stage_select.variables[0].name, "choice");
+        assert_eq!(
+            multi_stage_select.variables[0].kind,
+            VariableDeclKind::SelectLoop
+        );
+        assert_eq!(
+            multi_stage_select.variables[0].name_range,
+            stage_select_range
+        );
+        assert_eq!(
+            multi_stage_select.variables[0].full_range,
+            stage_select_range
+        );
+    }
 }
 
 #[cfg(kani)]
