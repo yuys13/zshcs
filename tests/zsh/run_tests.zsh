@@ -154,7 +154,7 @@ test_completion_hooks_and_options() {
 # Test 6: Capture Script Interactive Zpty Completion End-to-End
 # ------------------------------------------------------------------------------
 test_capture_script_e2e() {
-    local capture_cache="$TEST_TMPDIR/capture_e2e_cache"
+    local capture_cache="$TEST_TMPDIR/cache"
     mkdir -p "$capture_cache"
 
     # Spawn capture.zsh via zsh subshell and feed commands via coproc / pipe
@@ -188,7 +188,7 @@ test_capture_script_e2e() {
 # Test 7: Capture Script Invalid Message Error Handling
 # ------------------------------------------------------------------------------
 test_capture_script_invalid_message() {
-    local capture_cache="$TEST_TMPDIR/invalid_msg_cache"
+    local capture_cache="$TEST_TMPDIR/cache"
     mkdir -p "$capture_cache"
 
     local err_output
@@ -209,7 +209,7 @@ test_capture_script_invalid_message() {
 # Test 8: Sequential Multiple Queries Over Single Pty Session
 # ------------------------------------------------------------------------------
 test_capture_script_sequential_queries() {
-    local capture_cache="$TEST_TMPDIR/seq_cache"
+    local capture_cache="$TEST_TMPDIR/cache"
     mkdir -p "$capture_cache"
 
     local result
@@ -292,7 +292,7 @@ test_compadd_hook_delegation() {
 # Test 10: Directory Sync with Spaces and Quotes
 # ------------------------------------------------------------------------------
 test_chdir_with_spaces_and_quotes() {
-    local capture_cache="$TEST_TMPDIR/spaces_cache"
+    local capture_cache="$TEST_TMPDIR/cache"
     mkdir -p "$capture_cache"
 
     local special_dir="$TEST_TMPDIR/special dir with spaces and 'quotes'"
@@ -396,10 +396,15 @@ test_capture_script_missing_rc_empty_input_and_eof() {
     [[ "$err_out" == *"rcfile not found"* ]] || { print -u2 "Expected rcfile not found error, got: $err_out"; return 1; }
 
     # 2. Empty input: returns EOC and EOF on stdin exits cleanly (0)
-    local eof_cache="$TEST_TMPDIR/eof_cache"
+    local eof_cache="$TEST_TMPDIR/cache"
     mkdir -p "$eof_cache"
+    local tiny_bin="$TEST_TMPDIR/tiny_bin"
+    mkdir -p "$tiny_bin"
+    local zsh_bin
+    zsh_bin=$(command -v zsh)
+    ln -sf "$zsh_bin" "$tiny_bin/zsh"
     local out_eof
-    out_eof=$(ZSHCS_CACHE_DIR="$eof_cache" zsh --no-rcs "$CAPTURE_SCRIPT" <<< "input:") || {
+    out_eof=$(PATH="$tiny_bin" ZSHCS_CACHE_DIR="$eof_cache" zsh --no-rcs "$CAPTURE_SCRIPT" <<< "input:") || {
         print -u2 "Expected clean exit 0 on EOF after empty input:"
         return 1
     }
