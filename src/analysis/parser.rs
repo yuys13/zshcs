@@ -172,27 +172,6 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             let trimmed = stmt.text.trim_start();
             let trimmed_end = trimmed.trim_end();
             if trimmed.is_empty() || trimmed.starts_with('#') {
-                if is_last_stmt && has_line_continuation {
-                    if next_pending_decl_kw.is_none() {
-                        next_pending_decl_kw = pending_decl_for_this_stmt;
-                        next_pending_decl_global = pending_decl_global_for_this_stmt;
-                    }
-                    if !next_pending_function_kw {
-                        next_pending_function_kw = pending_function_for_this_stmt;
-                    }
-                    if next_pending_for_or_select_kw.is_none() {
-                        next_pending_for_or_select_kw = pending_for_or_select_for_this_stmt;
-                    }
-                    if !next_pending_read_kw {
-                        next_pending_read_kw = pending_read_for_this_stmt;
-                    }
-                    if !next_pending_alias_kw {
-                        next_pending_alias_kw = pending_alias_for_this_stmt;
-                    }
-                    if !next_pending_source_kw {
-                        next_pending_source_kw = pending_source_for_this_stmt;
-                    }
-                }
                 continue;
             }
 
@@ -1400,7 +1379,7 @@ fn_a() {
             ("for_brace_cont", "for item {echo mid \\\nhi}\n"),
             ("for_semi_in_paren", "for \\\nitem a(b; \\\nc\n"),
             ("for_semi_in_paren_glued_bs", "for \\\nitem a(b;\\\nc\n"),
-            ("for_in_semi_glued_bs", "for \\\nitem (in;\\\nc\n"),
+            ("for_in_semi_glued_bs", "for \\\nitem a(x in;\\\nc\n"),
             (
                 "for_next_line_paren_list",
                 "for item \\\n(a \\\nb); do\ndone\n",
