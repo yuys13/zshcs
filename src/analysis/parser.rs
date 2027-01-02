@@ -691,21 +691,18 @@ pub fn parse_document(text: &str) -> DocumentIndex {
             }
 
             // 5.2 `for VAR in ...`, `for VAR (...)`, `for VAR ; do`, `select VAR in ...`
-            let for_or_select_kind = if trimmed.starts_with("for ") || trimmed.starts_with("for\t")
-            {
+            let for_or_select_kind = if let Some(loop_kind) = pending_for_or_select_for_this_stmt {
+                Some((0, loop_kind))
+            } else if trimmed.starts_with("for ") || trimmed.starts_with("for\t") {
                 Some((4, VariableDeclKind::ForLoop))
             } else if trimmed.starts_with("select ") || trimmed.starts_with("select\t") {
                 Some((7, VariableDeclKind::SelectLoop))
             } else {
-                pending_for_or_select_for_this_stmt.map(|k| (0, k))
+                None
             };
 
             if let Some((kw_len, loop_kind)) = for_or_select_kind {
-                let after_kw = if pending_for_or_select_for_this_stmt.is_some() {
-                    trimmed
-                } else {
-                    &trimmed[kw_len..]
-                };
+                let after_kw = &trimmed[kw_len..];
                 let doc_comment = extract_preceding_comment_block(&lines, line_idx);
                 let mut extracted_any = false;
                 for (word_offset, word) in split_words_with_offsets(after_kw) {
@@ -1187,6 +1184,98 @@ fn_a() {
         assert_eq!(qux.full_range.start.line, 10);
         assert_eq!(qux.full_range.end.line, 12);
         assert_eq!(qux.full_range.end.character, 1);
+    }
+
+    #[test]
+    fn test_parse_for_continuation_starting_with_for_keyword_column_offset() {
+        let index = parse_document("for \\\nfor item in a");
+        assert_eq!(index.variables.len(), 1);
+        let expected = Range::new(Position::new(1, 4), Position::new(1, 8));
+        assert_eq!(index.variables[0].name, "item");
+        assert_eq!(index.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(index.variables[0].name_range, expected);
+        assert_eq!(index.variables[0].full_range, expected);
+
+        let short = parse_document("for \\\nfor x");
+        assert_eq!(short.variables.len(), 1);
+        assert_eq!(short.variables[0].name, "x");
+        assert_eq!(short.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            short.variables[0].name_range,
+            Range::new(Position::new(1, 4), Position::new(1, 5))
+        );
+
+        let indented = parse_document("for \\\n  for\titem in a");
+        assert_eq!(indented.variables.len(), 1);
+        assert_eq!(indented.variables[0].name, "item");
+        assert_eq!(indented.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            indented.variables[0].name_range,
+            Range::new(Position::new(1, 6), Position::new(1, 10))
+        );
+
+        let unicode = parse_document("for \\\nfor 😊 item in a");
+        assert_eq!(unicode.variables.len(), 2);
+        assert_eq!(unicode.variables[0].name, "😊");
+        assert_eq!(unicode.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            unicode.variables[0].name_range,
+            Range::new(Position::new(1, 4), Position::new(1, 6))
+        );
+        assert_eq!(unicode.variables[1].name, "item");
+        assert_eq!(unicode.variables[1].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            unicode.variables[1].name_range,
+            Range::new(Position::new(1, 7), Position::new(1, 11))
+        );
+    }
+
+    #[test]
+    fn test_parse_select_and_cross_keyword_continuation_column_offset_and_kind() {
+        let select_cont = parse_document("select \\\nselect choice in one two");
+        assert_eq!(select_cont.variables.len(), 1);
+        assert_eq!(select_cont.variables[0].name, "choice");
+        assert_eq!(select_cont.variables[0].kind, VariableDeclKind::SelectLoop);
+        assert_eq!(
+            select_cont.variables[0].name_range,
+            Range::new(Position::new(1, 7), Position::new(1, 13))
+        );
+
+        let select_then_for = parse_document("select \\\nfor choice in one two");
+        assert_eq!(select_then_for.variables.len(), 1);
+        assert_eq!(select_then_for.variables[0].name, "choice");
+        assert_eq!(
+            select_then_for.variables[0].kind,
+            VariableDeclKind::SelectLoop
+        );
+        assert_eq!(
+            select_then_for.variables[0].name_range,
+            Range::new(Position::new(1, 4), Position::new(1, 10))
+        );
+
+        let for_then_select = parse_document("for \\\nselect item in one two");
+        assert_eq!(for_then_select.variables.len(), 1);
+        assert_eq!(for_then_select.variables[0].name, "item");
+        assert_eq!(for_then_select.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            for_then_select.variables[0].name_range,
+            Range::new(Position::new(1, 7), Position::new(1, 11))
+        );
+
+        let tabbed = parse_document("for\titem in a\nselect\tchoice in b");
+        assert_eq!(tabbed.variables.len(), 2);
+        assert_eq!(tabbed.variables[0].name, "item");
+        assert_eq!(tabbed.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            tabbed.variables[0].name_range,
+            Range::new(Position::new(0, 4), Position::new(0, 8))
+        );
+        assert_eq!(tabbed.variables[1].name, "choice");
+        assert_eq!(tabbed.variables[1].kind, VariableDeclKind::SelectLoop);
+        assert_eq!(
+            tabbed.variables[1].name_range,
+            Range::new(Position::new(1, 7), Position::new(1, 13))
+        );
     }
 }
 
