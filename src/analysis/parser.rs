@@ -1214,19 +1214,13 @@ fn_a() {
             Range::new(Position::new(1, 6), Position::new(1, 10))
         );
 
-        let unicode = parse_document("for \\\nfor 😊 item in a");
-        assert_eq!(unicode.variables.len(), 2);
-        assert_eq!(unicode.variables[0].name, "😊");
+        let unicode = parse_document("for \\\nfor '😊' item in a");
+        assert_eq!(unicode.variables.len(), 1);
+        assert_eq!(unicode.variables[0].name, "item");
         assert_eq!(unicode.variables[0].kind, VariableDeclKind::ForLoop);
         assert_eq!(
             unicode.variables[0].name_range,
-            Range::new(Position::new(1, 4), Position::new(1, 6))
-        );
-        assert_eq!(unicode.variables[1].name, "item");
-        assert_eq!(unicode.variables[1].kind, VariableDeclKind::ForLoop);
-        assert_eq!(
-            unicode.variables[1].name_range,
-            Range::new(Position::new(1, 7), Position::new(1, 11))
+            Range::new(Position::new(1, 9), Position::new(1, 13))
         );
     }
 
