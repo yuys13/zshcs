@@ -723,9 +723,10 @@ pub fn split_declaration_tokens(input: &str) -> Vec<DeclarationToken<'_>> {
     tokens
 }
 
-/// Extracts a `read` command from a statement (supporting `while read ...`, `IFS= read ...`, etc.).
+/// Extracts a `read` command from a statement (supporting `while read ...`, `IFS= read ...`,
+/// and unspaced trailing line continuations such as `read\` and `while read\`).
 pub fn find_read_command(stmt_text: &str) -> Option<(usize, &str)> {
-    if stmt_text.starts_with("read ") || stmt_text.starts_with("read\t") {
+    if stmt_text.starts_with("read ") || stmt_text.starts_with("read\t") || stmt_text == "read\\" {
         return Some((0, &stmt_text[5..]));
     }
 
@@ -735,6 +736,14 @@ pub fn find_read_command(stmt_text: &str) -> Option<(usize, &str)> {
             let read_start = pos + 1;
             return Some((read_start, &stmt_text[read_start + 5..]));
         }
+    }
+
+    if let Some(prefix) = stmt_text
+        .strip_suffix(" read\\")
+        .or_else(|| stmt_text.strip_suffix("\tread\\"))
+    {
+        let read_start = prefix.len() + 1;
+        return Some((read_start, &stmt_text[read_start + 5..]));
     }
 
     None
@@ -1972,6 +1981,32 @@ mod tests {
             assert!(
                 !ends_with_line_continuation(&deep),
                 "expected depth overflow guard to return false for {deep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_find_read_command() {
+        for (input, expected) in [
+            ("read x", Some((0, "x"))),
+            ("read\tx", Some((0, "x"))),
+            ("read\\", Some((0, ""))),
+            ("while read x", Some((6, "x"))),
+            ("while\tread x", Some((6, "x"))),
+            ("while read\tx", Some((6, "x"))),
+            ("while\tread\tx", Some((6, "x"))),
+            ("while read\\", Some((6, ""))),
+            ("while\tread\\", Some((6, ""))),
+            ("IFS= read\\", Some((5, ""))),
+            ("read x read\\", Some((0, "x read\\"))),
+            ("read\\x", None),
+            ("myread\\", None),
+            ("echo hi", None),
+        ] {
+            assert_eq!(
+                find_read_command(input),
+                expected,
+                "unexpected find_read_command result for {input:?}"
             );
         }
     }
