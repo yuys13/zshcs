@@ -2087,18 +2087,22 @@ readonly RO_VAR="ro"
         let text = r#"
 # COMMENTED_VAR="invisible"
 # commented_fn() { : }
-🍣_VAR="sushi"
+𠮷_VAR="yoshi"
+🍣_INVALID_VAR="invalid"
 こんにちは_func() {
     echo "hello"
 }
+🍣_func() { : }
 # trailing comment
 "#;
-        let syms = extract_local_symbols_from_text(text, Position::new(8, 0));
+        let syms = extract_local_symbols_from_text(text, Position::new(10, 0));
         let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
         assert!(!names.contains(&"COMMENTED_VAR"));
         assert!(!names.contains(&"commented_fn"));
-        assert!(names.contains(&"🍣_VAR"));
+        assert!(names.contains(&"𠮷_VAR"));
+        assert!(!names.contains(&"🍣_INVALID_VAR"));
         assert!(names.contains(&"こんにちは_func"));
+        assert!(names.contains(&"🍣_func"));
     }
 
     #[test]
@@ -3185,6 +3189,34 @@ local \
         assert_eq!(
             determine_completion_context(r#"echo "\\${var:-" # foo"#),
             (CompletionContext::CommandOrWord, "foo")
+        );
+    }
+
+    #[test]
+    fn test_determine_completion_context_stops_variable_scan_at_non_ascii_symbols() {
+        assert_eq!(
+            determine_completion_context("echo \"値：$val、"),
+            (CompletionContext::None, "")
+        );
+        assert_eq!(
+            determine_completion_context("echo \"値：$val😊"),
+            (CompletionContext::None, "")
+        );
+        assert_eq!(
+            determine_completion_context("echo \"値：$変数"),
+            (CompletionContext::Variable, "$変数")
+        );
+        assert_eq!(
+            determine_completion_context("echo $foo😊"),
+            (CompletionContext::CommandOrWord, "foo😊")
+        );
+        assert_eq!(
+            determine_completion_context("echo $((val、"),
+            (CompletionContext::Arithmetic, "")
+        );
+        assert_eq!(
+            determine_completion_context("echo $((変数"),
+            (CompletionContext::Arithmetic, "変数")
         );
     }
 }

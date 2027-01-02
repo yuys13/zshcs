@@ -1333,6 +1333,22 @@ fn_a() {
             stage_select_range
         );
     }
+
+    #[test]
+    fn test_parse_document_rejects_non_ascii_symbol_and_emoji_variable_names() {
+        let index =
+            parse_document("local 😊=1\n。=2\nfor 😊 item in a\nread 😊 line\nlocal 変数=3\n");
+        let names: Vec<&str> = index.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, vec!["item", "line", "変数"]);
+
+        assert_eq!(index.variables[0].kind, VariableDeclKind::ForLoop);
+        assert_eq!(
+            index.variables[0].name_range,
+            Range::new(Position::new(2, 7), Position::new(2, 11))
+        );
+        assert_eq!(index.variables[1].kind, VariableDeclKind::Read);
+        assert_eq!(index.variables[2].kind, VariableDeclKind::Keyword("local"));
+    }
 }
 
 #[cfg(kani)]

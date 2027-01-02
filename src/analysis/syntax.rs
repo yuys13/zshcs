@@ -94,44 +94,18 @@ pub fn range_contains(parent: &Range, child: &Range) -> bool {
 }
 
 /// Determines whether a character is a valid identifier character in a shell variable name.
+///
+/// Accepts Unicode alphanumeric characters and `_`, matching Zsh's default
+/// (`NO_POSIX_IDENTIFIERS`) `iident` behavior for ASCII, CJK, accented Latin,
+/// Greek, and fullwidth alphanumerics while rejecting non-ASCII symbols,
+/// punctuation, emojis, combining marks, whitespace, and control characters.
+///
+/// Known limitation: Rust's `char::is_alphanumeric` includes Unicode `No`
+/// (Other Number) characters such as `①`, `²`, and `½`, which Zsh rejects under
+/// typical `LC_CTYPE` locales.
 #[inline]
 pub fn is_var_ident_char(c: char) -> bool {
-    c.is_alphanumeric()
-        || c == '_'
-        || (!c.is_ascii()
-            && !c.is_whitespace()
-            && !matches!(
-                c,
-                '{' | '}'
-                    | '['
-                    | ']'
-                    | '('
-                    | ')'
-                    | '"'
-                    | '\''
-                    | '`'
-                    | '\\'
-                    | '$'
-                    | '#'
-                    | ';'
-                    | ','
-                    | '='
-                    | ':'
-                    | '/'
-                    | '.'
-                    | '-'
-                    | '+'
-                    | '*'
-                    | '?'
-                    | '!'
-                    | '~'
-                    | '^'
-                    | '|'
-                    | '&'
-                    | '<'
-                    | '>'
-                    | '\0'
-            ))
+    c.is_alphanumeric() || c == '_'
 }
 
 /// Determines whether a character is part of a shell function name or bare identifier word.
@@ -1713,6 +1687,31 @@ mod tests {
             find_matching_closing_brace(&["} { echo ok; }"], 0, 0),
             (0, 14)
         );
+    }
+
+    #[test]
+    fn test_is_var_ident_char_accepts_alphanumeric_and_rejects_non_ascii_symbols() {
+        for ch in [
+            'a', 'Z', '0', '_', '変', '数', 'α', 'é', '１', 'ａ', 'ー', '々', '〆', 'ヵ', 'ヶ',
+            '٠', 'Ⅲ',
+        ] {
+            assert!(
+                is_var_ident_char(ch),
+                "expected {ch:?} (U+{:04X}) to be a valid variable identifier char",
+                ch as u32
+            );
+        }
+
+        for ch in [
+            '-', '$', '=', ' ', '\n', '\0', '😊', '✅', '。', '、', '！', '「', '」', '・', '　',
+            '＋', '＝', '\u{0301}', '\u{009B}', '\u{200D}',
+        ] {
+            assert!(
+                !is_var_ident_char(ch),
+                "expected {ch:?} (U+{:04X}) to be rejected as a variable identifier char",
+                ch as u32
+            );
+        }
     }
 }
 
