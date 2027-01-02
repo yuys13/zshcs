@@ -1377,6 +1377,8 @@ fn_a() {
             ("for_do_glued_bs", "for \\\nitem do\\\n echo hi; done\n"),
             ("for_paren_cont", "for \\\nitem (a \\\nb); do\ndone\n"),
             ("for_brace_cont", "for item {echo mid \\\nhi}\n"),
+            // Defensive synthetic inputs with unclosed `(` where `split_line_statements`
+            // does not split `;`.
             ("for_semi_in_paren", "for \\\nitem a(b; \\\nc\n"),
             ("for_semi_in_paren_glued_bs", "for \\\nitem a(b;\\\nc\n"),
             ("for_in_semi_glued_bs", "for \\\nitem a(x in;\\\nc\n"),
@@ -1560,6 +1562,38 @@ fn_a() {
             read_leading_brace.variables[0].kind,
             VariableDeclKind::Direct
         );
+
+        let source_leading_semi = parse_document("source \\\n; foo.zsh\n");
+        assert!(source_leading_semi.sources.is_empty());
+
+        let alias_leading_semi = parse_document("alias \\\n; x=1\n");
+        assert!(alias_leading_semi.aliases.is_empty());
+        let als_names: Vec<&str> = alias_leading_semi
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(als_names, vec!["x"]);
+        assert_eq!(
+            alias_leading_semi.variables[0].kind,
+            VariableDeclKind::Direct
+        );
+
+        let fn_leading_semi = parse_document("function \\\n; foo\n");
+        assert!(fn_leading_semi.functions.is_empty());
+
+        let local_global_leading_semi = parse_document("fn_a() {\n  local -g \\\n  ; x=1\n}\n");
+        let lgls_names: Vec<&str> = local_global_leading_semi
+            .variables
+            .iter()
+            .map(|v| v.name.as_str())
+            .collect();
+        assert_eq!(lgls_names, vec!["x"]);
+        assert_eq!(
+            local_global_leading_semi.variables[0].kind,
+            VariableDeclKind::Direct
+        );
+        assert!(!local_global_leading_semi.variables[0].is_function_local);
     }
 
     #[test]
