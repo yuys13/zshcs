@@ -234,8 +234,9 @@ fn find_closing_backtick(bytes: &[u8], start: usize) -> Option<usize> {
 /// `is_comment_preceding_delim`-guarded `#` comment starts.
 ///
 /// Known limitations: `extended_glob` qualifiers (`(#qN)`), argument-position `{#...`,
-/// and unmatched/nested double quotes inside `"${...}"` are not fully modeled without
-/// a full Zsh grammar parser.
+/// comments inside unquoted `${...$(... # \)}`, unmatched `)` in `case` patterns inside
+/// `$(...)`, and unmatched/nested double quotes inside `"${...}"` are not fully modeled
+/// without a full Zsh grammar parser.
 pub fn ends_with_line_continuation(line: &str) -> bool {
     let line = line.strip_suffix('\r').unwrap_or(line);
     if !line.ends_with('\\') {
@@ -1917,8 +1918,10 @@ mod tests {
             ("echo hi", false),
             ("for item \\ ", false),
             ("\\", true),
+            ("\\\r", true),
             ("for item \\", true),
             ("for item \\\r", true),
+            ("for item \\\r\r", false),
             ("for item \\\\", false),
             ("for item \\\\\\", true),
             ("echo 'unclosed \\", false),
@@ -1932,8 +1935,12 @@ mod tests {
             ("echo ${#arr} \\", true),
             ("echo } \\", true),
             (r"echo \${ # comment \", false),
+            (r"echo \\\${ # comment \", false),
             (r"echo \\${ # not comment } \", true),
+            (r"echo \\${#var} \", true),
+            (r"echo $\{ # comment \", false),
             ("# comment \\", false),
+            ("# comment \\\r", false),
             ("for item # comment \\", false),
             ("{ # comment \\", false),
             ("{# comment \\", false),
@@ -2057,6 +2064,185 @@ mod kani_proofs {
         if range_contains(&a, &b) && range_contains(&b, &a) {
             assert_eq!(a, b);
         }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn kani_fast_ends_with_line_continuation_safety_and_invariants() {
+        with_any_utf8::<8>(|line| {
+            let has_cont = ends_with_line_continuation(line);
+            let trimmed = line.strip_suffix('\r').unwrap_or(line);
+            if has_cont {
+                assert!(trimmed.ends_with('\\'));
+                assert!(trimmed.is_char_boundary(trimmed.len() - 1));
+            }
+            if line.starts_with('#') {
+                assert!(!has_cont);
+            }
+
+            let bytes = line.as_bytes();
+            let len = bytes.len();
+
+            if len == 1 && bytes[0] == b'\\' {
+                assert!(has_cont);
+            }
+            if len == 2 && bytes[0] == b'\\' && bytes[1] == b'\r' {
+                assert!(has_cont);
+            }
+            if len >= 2 && bytes[len - 2] == b'\r' && bytes[len - 1] == b'\r' {
+                assert!(!has_cont);
+            }
+
+            // Escaped `\${` must not enter parameter-brace depth: a subsequent
+            // comment delimiter + `#` starts a comment, suppressing continuation.
+            if len >= 5
+                && bytes[0] == b'\\'
+                && bytes[1] == b'$'
+                && bytes[2] == b'{'
+                && is_comment_preceding_delim(bytes[3])
+                && bytes[4] == b'#'
+            {
+                assert!(!has_cont);
+            }
+
+            // Even backslashes (`\\${...}`) must still enter parameter-brace depth
+            // so `#` inside `${...}` is not treated as a comment start.
+            if len == 8
+                && bytes[0] == b'\\'
+                && bytes[1] == b'\\'
+                && bytes[2] == b'$'
+                && bytes[3] == b'{'
+                && is_comment_preceding_delim(bytes[4])
+                && bytes[5] == b'#'
+                && bytes[6] == b'}'
+                && bytes[7] == b'\\'
+            {
+                assert!(has_cont);
+            }
+
+            // Escaped delimiters (`\<delim>#\`) must not start a comment.
+            if len == 4
+                && bytes[0] == b'\\'
+                && is_comment_preceding_delim(bytes[1])
+                && bytes[2] == b'#'
+                && bytes[3] == b'\\'
+            {
+                assert!(has_cont);
+            }
+
+            // Closed backticks (`` ``#\ ``) and `}#\` do not start a comment before `#`.
+            if len == 4
+                && bytes[0] == b'`'
+                && bytes[1] == b'`'
+                && bytes[2] == b'#'
+                && bytes[3] == b'\\'
+            {
+                assert!(has_cont);
+            }
+            if len == 3 && bytes[0] == b'}' && bytes[1] == b'#' && bytes[2] == b'\\' {
+                assert!(has_cont);
+            }
+
+            // Unclosed backtick inner `#`, unclosed single quote, and unclosed ANSI-C quote
+            // suppress line continuation.
+            if len >= 2
+                && bytes[0] == b'`'
+                && bytes[1] == b'#'
+                && !bytes_contains(&bytes[1..], b'`')
+            {
+                assert!(!has_cont);
+            }
+            if !bytes.is_empty() && bytes[0] == b'\'' && !bytes_contains(&bytes[1..], b'\'') {
+                assert!(!has_cont);
+            }
+            if len >= 2
+                && bytes[0] == b'$'
+                && bytes[1] == b'\''
+                && !bytes_contains(&bytes[2..], b'\'')
+            {
+                assert!(!has_cont);
+            }
+
+            // ANSI-C `$'\''\` respects backslash-escaped single quote inside `$'...'`.
+            if len == 6
+                && bytes[0] == b'$'
+                && bytes[1] == b'\''
+                && bytes[2] == b'\\'
+                && bytes[3] == b'\''
+                && bytes[4] == b'\''
+                && bytes[5] == b'\\'
+            {
+                assert!(has_cont);
+            }
+
+            // Nested braces inside `${...}` preserve parameter-brace depth.
+            if len == 6
+                && bytes[0] == b'$'
+                && bytes[1] == b'{'
+                && bytes[2] == b'{'
+                && bytes[3] == b'}'
+                && bytes[4] == b'#'
+                && bytes[5] == b'\\'
+            {
+                assert!(has_cont);
+            }
+            if len == 8
+                && bytes[0] == b'$'
+                && bytes[1] == b'{'
+                && bytes[2] == b'{'
+                && bytes[3] == b'}'
+                && bytes[4] == b'}'
+                && bytes[5] == b' '
+                && bytes[6] == b'#'
+                && bytes[7] == b'\\'
+            {
+                assert!(!has_cont);
+            }
+
+            // Command substitutions and nested subshells track quote/paren frames.
+            if len == 7
+                && bytes[0] == b'"'
+                && bytes[1] == b'$'
+                && bytes[2] == b'('
+                && bytes[3] == b'#'
+                && bytes[4] == b')'
+                && bytes[5] == b'"'
+                && bytes[6] == b'\\'
+            {
+                assert!(!has_cont);
+            }
+            if len == 7
+                && bytes[0] == b'"'
+                && bytes[1] == b'$'
+                && bytes[2] == b'('
+                && bytes[3] == b')'
+                && bytes[4] == b'"'
+                && bytes[5] == b'#'
+                && bytes[6] == b'\\'
+            {
+                assert!(has_cont);
+            }
+            if len == 6
+                && bytes[0] == b'$'
+                && bytes[1] == b'('
+                && bytes[2] == b'a'
+                && bytes[3] == b')'
+                && bytes[4] == b'#'
+                && bytes[5] == b'\\'
+            {
+                assert!(has_cont);
+            }
+            if len == 6
+                && bytes[0] == b'$'
+                && bytes[1] == b'('
+                && bytes[2] == b'('
+                && bytes[3] == b')'
+                && bytes[4] == b'#'
+                && bytes[5] == b'\\'
+            {
+                assert!(!has_cont);
+            }
+        });
     }
 
     #[kani::proof]
