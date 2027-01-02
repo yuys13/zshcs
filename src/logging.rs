@@ -120,7 +120,8 @@ mod tests {
 
     #[test]
     fn test_init_logging_idempotent() {
-        let _env = crate::test_utils::EnvLock::acquire();
+        let mut env = crate::test_utils::EnvLock::acquire();
+        env.set("ZSHCS_LOG", "off");
         // Calling init_logging multiple times should not panic
         init_logging();
         init_logging();
